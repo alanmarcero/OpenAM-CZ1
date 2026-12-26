@@ -1,0 +1,474 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "plugin/PluginEditor.h"
+
+namespace cz1_plugin {
+
+namespace {
+
+suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMCZ1Processor& proc,
+                                                    std::function<void()> onBrowser,
+                                                    std::function<void()> onSettings,
+                                                    std::function<void(float)> onZoom,
+                                                    std::function<void()> onToggleKb) {
+    suite::SuiteToolbar::Callbacks cb;
+    cb.onOpenBrowser = std::move(onBrowser);
+    cb.onPrevPatch   = [&proc]() { proc.stepPatch(-1); };
+    cb.onNextPatch   = [&proc]() { proc.stepPatch(1); };
+    cb.onUndo        = [&proc]() { proc.undoEdit(); };
+    cb.onRedo        = [&proc]() { proc.redoEdit(); };
+    cb.onSelectAb    = [&proc](int slot) { proc.selectAbSlot(slot); };
+    cb.onCopyAb      = [&proc]() { proc.copyAbSlot(); };
+    cb.onPanic       = [&proc]() { proc.triggerPanic(); };
+    cb.onMasterVolumeChanged = [&proc](float db) {
+        auto s = proc.extendedSettings();
+        s.rt.masterVolumeDb = db;
+        proc.applyExtendedSettings(s);
+    };
+    cb.onLimiterModeChanged = [&proc](int mode) {
+        auto s = proc.extendedSettings();
+        s.rt.limiterMode = mode;
+        proc.applyExtendedSettings(s);
+    };
+    cb.onMasterLockToggled = [&proc](bool locked) {
+        auto s = proc.extendedSettings();
+        s.rt.lockMasterSection = locked;
+        proc.applyExtendedSettings(s);
+    };
+    cb.onTogglePostFx = [&proc]() {
+        auto s = proc.extendedSettings();
+        s.rt.postFx.enabled = !s.rt.postFx.enabled;
+        proc.applyExtendedSettings(s);
+    };
+    cb.onZoomSelected   = std::move(onZoom);
+    cb.onToggleKeyboard = std::move(onToggleKb);
+    cb.onOpenSettings   = std::move(onSettings);
+    cb.onRenderWav      = [&proc]() { return proc.renderWavPreviewClip(); };
+    return cb;
+}
+
+} // namespace
+
+OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
+    : juce::AudioProcessorEditor(&processor),
+      proc_(processor),
+      toolbar_(makeToolbarCallbacks(
+                   processor,
+                   [this]() { openPatchBrowser(); },
+                   [this]() { openSettingsDialog(); },
+                   [this](float scale) {
+                       auto s = proc_.extendedSettings();
+                       if (scale < 0.0f) {
+                           const auto area = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea;
+                           const int baseH = proc_.isKeybedVisible() ? kExpandedHeight : kCollapsedHeight;
+                           s.uiScale = std::clamp(std::min(static_cast<float>(area.getWidth() - 40) / static_cast<float>(kBaseWidth),
+                                                           static_cast<float>(area.getHeight() - 60) / static_cast<float>(baseH)),
+                                                  0.5f, 2.0f);
+                       } else {
+                           s.uiScale = std::clamp(scale, 0.5f, 2.0f);
+                       }
+                       proc_.applyExtendedSettings(s);
+                       updateWindowDimensions();
+                   },
+                   [this]() {
+                       proc_.setKeybedVisible(!proc_.isKeybedVisible());
+                       updateWindowDimensions();
+                   }),
+               false, // showMidiDrag (CZ-1 has no arp/seq MIDI clip export)
+               true,  // showPostFx
+               true), // showKeyboardToggle
+      fascia_(processor, cz1_ui::Cz1FasciaPanel::Callbacks{
+                             [this]() { browseForRomOrCart(); },
+                             [this]() { browseImportSysex(); },
+                             [this]() { browseExportSysex(); },
+                             [this](const juce::String& pid, juce::Component& anchor) {
+                                 proc_.midiCc().showMenu(pid, anchor);
+                             },
+                             [this](const std::vector<juce::String>& pids) {
+                                 proc_.midiCc().showMenu(pids, fascia_);
+                             } }),
+      studioDeck_(processor, cz1_ui::Cz1StudioDeck::Callbacks{
+                                 [this](const juce::String& pid, const juce::String& desc) {
+                                     handleParamHover(pid, desc);
+                                 },
+                                 [this]() {
+                                     hoveredParamId_.clear();
+                                     hoverBar_.clearInfo();
+                                 },
+                                 [this](const juce::String& pid, juce::Component& anchor) {
+                                     proc_.midiCc().showMenu(pid, anchor);
+                                 },
+                                 [this](const std::vector<juce::String>& pids, juce::Component& anchor) {
+                                     proc_.midiCc().showMenu(pids, anchor);
+                                 },
+                                 [this](const juce::String& tag) {
+                                     proc_.pushUndoSnapshot(tag);
+                                 } }),
+      bottomDeck_(processor) {
+    setWantsKeyboardFocus(true);
+    rootCanvas_.setTitle("OpenAM-CZ1 Main Surface");
+    rootCanvas_.setDescription("OpenAM-CZ1 16-Oscillator Phase Distortion Synthesizer");
+    addAndMakeVisible(rootCanvas_);
+
+    rootCanvas_.addAndMakeVisible(toolbar_);
+    rootCanvas_.addAndMakeVisible(fascia_);
+    rootCanvas_.addAndMakeVisible(studioDeck_);
+    rootCanvas_.addAndMakeVisible(bottomDeck_);
+    rootCanvas_.addAndMakeVisible(hoverBar_);
+    hoverBar_.setTitle("Parameter Hover Info Bar");
+    hoverBar_.setDescription("Displays active parameter name, live value, MIDI CC assignment, and help description");
+    hoverBar_.clearInfo();
+
+    // Ensure default UI scale opens crisply at 100% when freshly created in headless / standalone hosts
+    if (std::abs(proc_.extendedSettings().uiScale - 0.85f) < 0.001f)
+        proc_.extendedSettings().uiScale = 1.0f;
+
+    applyThemeAndPrefs();
+    updateWindowDimensions();
+    syncUiNow(); // Immediate cold-open program name & envelope display [SUITE-035]
+    startTimerHz(30);
+}
+
+OpenAMCZ1Editor::~OpenAMCZ1Editor() {
+    stopTimer();
+    if (auditionHeldNote_ >= 0)
+        proc_.sendUiNoteOff(auditionHeldNote_);
+}
+
+void OpenAMCZ1Editor::selectEnvelopeTab(int envIdx) {
+    studioDeck_.selectEnvelopeTab(envIdx);
+    syncUiNow();
+}
+
+void OpenAMCZ1Editor::applyThemeAndPrefs() {
+    const auto& s = proc_.extendedSettings();
+    const auto theme = suite::ToolbarTheme::forTheme(s.theme, cz1_ui::Palette::kTurquoise);
+    toolbar_.setTheme(theme);
+    hoverBar_.setTheme(theme);
+    if (browserDrawer_)
+        browserDrawer_->setTheme(theme);
+    if (settingsDrawer_)
+        settingsDrawer_->setTheme(theme);
+
+    fascia_.setScrollWheelEnabled(s.scrollWheelEnabled);
+    studioDeck_.setScrollWheelEnabled(s.scrollWheelEnabled);
+
+    if (s.tooltipsEnabled) {
+        if (!tooltipWindow_)
+            tooltipWindow_ = std::make_unique<juce::TooltipWindow>(this, 350);
+    } else {
+        tooltipWindow_.reset();
+    }
+
+    toolbar_.setZoomPercent(juce::roundToInt(s.uiScale * 100.0f));
+}
+
+void OpenAMCZ1Editor::updateWindowDimensions() {
+    const bool kbVis = proc_.isKeybedVisible();
+    const bool hoverVis = proc_.extendedSettings().hoverBarEnabled;
+    bottomDeck_.setVisible(kbVis);
+    hoverBar_.setVisible(hoverVis);
+
+    const int baseH = (kbVis ? kExpandedHeight : kCollapsedHeight)
+                    - (hoverVis ? 0 : suite::HoverInfoBar::kBarHeight);
+    const float scale = std::clamp(proc_.extendedSettings().uiScale, 0.5f, 2.0f);
+
+    rootCanvas_.setBounds(0, 0, kBaseWidth, baseH);
+    rootCanvas_.setTransform(juce::AffineTransform::scale(scale));
+
+    const int scaledW = juce::roundToInt(static_cast<float>(kBaseWidth) * scale);
+    const int scaledH = juce::roundToInt(static_cast<float>(baseH) * scale);
+    setSize(scaledW, scaledH);
+
+    // Lay out children inside rootCanvas_
+    int y = 0;
+    toolbar_.setBounds(0, y, kBaseWidth, suite::SuiteToolbar::kBarHeight);
+    y += suite::SuiteToolbar::kBarHeight;
+
+    fascia_.setBounds(0, y, kBaseWidth, 178);
+    y += 178;
+
+    studioDeck_.setBounds(0, y, kBaseWidth, 508);
+    y += 508;
+
+    if (kbVis) {
+        bottomDeck_.setBounds(0, y, kBaseWidth, 124);
+        y += 124;
+    }
+    if (hoverVis)
+        hoverBar_.setBounds(0, y, kBaseWidth, suite::HoverInfoBar::kBarHeight);
+
+    const auto modalArea = juce::Rectangle<int>(0, suite::SuiteToolbar::kBarHeight,
+                                                kBaseWidth, baseH - suite::SuiteToolbar::kBarHeight);
+    if (browserDrawer_)
+        browserDrawer_->setBounds(modalArea);
+    if (settingsDrawer_)
+        settingsDrawer_->setBounds(modalArea.reduced(40, 20));
+}
+
+void OpenAMCZ1Editor::paint(juce::Graphics& g) {
+    g.fillAll(cz1_ui::Palette::kChassisBot);
+}
+
+void OpenAMCZ1Editor::resized() {
+}
+
+bool OpenAMCZ1Editor::keyPressed(const juce::KeyPress& key) {
+    if (key == juce::KeyPress::escapeKey) {
+        if (browserDrawer_ && browserDrawer_->isVisible()) {
+            closePatchBrowser();
+            return true;
+        }
+        if (settingsDrawer_ && settingsDrawer_->isVisible()) {
+            closeSettingsDialog();
+            return true;
+        }
+        proc_.triggerPanic();
+        return true;
+    }
+    const bool cmd = key.getModifiers().isCommandDown();
+    if (cmd && (key.getKeyCode() == 'z' || key.getKeyCode() == 'Z')) {
+        if (key.getModifiers().isShiftDown())
+            proc_.redoEdit();
+        else
+            proc_.undoEdit();
+        syncUiNow();
+        return true;
+    }
+    return false;
+}
+
+void OpenAMCZ1Editor::handleParamHover(const juce::String& paramId, const juce::String& desc) {
+    hoveredParamId_ = paramId;
+    hoveredDesc_    = desc;
+    auto* p = proc_.apvts().getParameter(paramId);
+    if (p == nullptr)
+        return;
+    const float plain = proc_.midiCc().valueFor(paramId);
+    const float norm  = std::clamp(p->convertTo0to1(plain), 0.0f, 1.0f);
+    hoverBar_.setInfo(p->getName(48),
+                      p->getText(norm, 32),
+                      proc_.midiCc().assignment(paramId),
+                      proc_.midiCc().isLocked(paramId),
+                      proc_.midiCc().isLearning(paramId),
+                      desc);
+}
+
+void OpenAMCZ1Editor::syncUiNow() {
+    proc_.syncPendingMidiProgramMessageThread();
+    const UiSnapshot snap = proc_.readUiSnapshot();
+    const auto& s = proc_.extendedSettings();
+
+    toolbar_.setPatchDisplay(proc_.currentPatchName(), proc_.isPatchDirty());
+    toolbar_.setUndoState(proc_.canUndo(), proc_.canRedo());
+    toolbar_.setAbState(proc_.activeAbSlot());
+    toolbar_.setMasterState(s.rt.masterVolumeDb, s.rt.limiterMode, s.rt.lockMasterSection);
+    toolbar_.setPostFxActive(s.rt.postFx.enabled);
+    toolbar_.setKeyboardVisibleState(proc_.isKeybedVisible());
+    toolbar_.updateTelemetry(snap.peakL, snap.peakR, snap.limiterGrDb, snap.limiterClipped,
+                             snap.activeVoices, snap.cpuPercent);
+
+    fascia_.syncFromProcessor(snap);
+    studioDeck_.syncFromProcessor(snap);
+    if (bottomDeck_.isVisible())
+        bottomDeck_.syncFromProcessor(snap);
+
+    if (hoveredParamId_.isNotEmpty())
+        handleParamHover(hoveredParamId_, hoveredDesc_);
+}
+
+void OpenAMCZ1Editor::timerCallback() {
+    syncUiNow();
+}
+
+void OpenAMCZ1Editor::openPatchBrowser() {
+    closeSettingsDialog();
+    if (!browserDrawer_) {
+        suite::PatchBrowserComponent::Callbacks cb;
+        cb.onLoadPatch = [this](const suite::PatchRecord& rec) {
+            proc_.selectBankPatch(rec.bankId, rec.slotIndex);
+            syncUiNow();
+        };
+        cb.onAutoAudition = [this]() {
+            if (auditionHeldNote_ >= 0)
+                proc_.sendUiNoteOff(auditionHeldNote_);
+            auditionHeldNote_ = 60;
+            proc_.sendUiNoteOn(60, 104);
+        };
+        cb.onStopAudition = [this]() {
+            if (auditionHeldNote_ >= 0) {
+                proc_.sendUiNoteOff(auditionHeldNote_);
+                auditionHeldNote_ = -1;
+            }
+        };
+        cb.onSavePatch   = [this](const juce::String& nm, const juce::String& cat) { proc_.savePatchToUserBank(nm, cat, false); };
+        cb.onSavePatchAs = [this](const juce::String& nm, const juce::String& cat) { proc_.savePatchToUserBank(nm, cat, true); };
+        cb.onRevertPatch = [this]() { proc_.revertCurrentPatch(); };
+        cb.onInitPatch   = [this]() { proc_.loadInitPatch(); };
+        cb.onMutatePatch = [this](float amt) { proc_.loadMutatedPatch(amt); };
+        cb.onCopyPatch   = [this]() { proc_.copyPatchToClipboard(); };
+        cb.onPastePatch  = [this]() { proc_.pastePatchFromClipboard(); };
+        cb.onImportFiles = [this]() { browseImportSysex(); };
+        cb.onExportSyx   = [this]() { browseExportSysex(); };
+        cb.onCreateUserBank    = [this](const juce::String& nm) { proc_.createUserBank(nm); };
+        cb.onRenameUserBank    = [this](const juce::String& id, const juce::String& nm) { proc_.renameUserBank(id, nm); };
+        cb.onDuplicateUserBank = [this](const juce::String& id) { proc_.duplicateUserBank(id); };
+        cb.onDeleteUserBank    = [this](const juce::String& id) { proc_.deleteUserBank(id); };
+        cb.onLoadCartridge     = [this](const juce::String&) { browseForRomOrCart(); };
+        cb.onRescan            = [this]() { proc_.rescanUserBanks(); };
+        cb.onAddExternalFolder = [this](const juce::File& f) {
+            proc_.patchManager().addExternalSource(f);
+            proc_.rescanUserBanks();
+        };
+        cb.onAddExternalFile = [this](const juce::File& f) {
+            proc_.patchManager().addExternalSource(f);
+            proc_.rescanUserBanks();
+        };
+        cb.onRemoveExternalSource = [this](const juce::String& id) {
+            proc_.patchManager().removeExternalSource(id);
+            proc_.rescanUserBanks();
+        };
+        cb.onClose = [this]() { closePatchBrowser(); };
+
+        browserDrawer_ = std::make_unique<suite::PatchBrowserComponent>(proc_.patchManager(), std::move(cb));
+        browserDrawer_->setTheme(suite::ToolbarTheme::forTheme(proc_.extendedSettings().theme, cz1_ui::Palette::kTurquoise));
+        rootCanvas_.addAndMakeVisible(*browserDrawer_);
+    }
+    browserDrawer_->setVisible(true);
+    browserDrawer_->toFront(true);
+    updateWindowDimensions();
+}
+
+void OpenAMCZ1Editor::closePatchBrowser() {
+    if (auditionHeldNote_ >= 0) {
+        proc_.sendUiNoteOff(auditionHeldNote_);
+        auditionHeldNote_ = -1;
+    }
+    if (browserDrawer_)
+        browserDrawer_->setVisible(false);
+}
+
+void OpenAMCZ1Editor::openSettingsDialog() {
+    closePatchBrowser();
+    settingsDrawer_.reset();
+
+    suite::ExtendedSettingsDialog::Callbacks cb;
+    cb.onSettingsChanged = [this](const suite::ExtendedSettings& s) {
+        const bool kbChanged = (s.keyboardVisible != proc_.isKeybedVisible());
+        const bool hoverChanged = (s.hoverBarEnabled != hoverBar_.isVisible());
+        const bool scaleChanged = (std::abs(s.uiScale - proc_.extendedSettings().uiScale) > 0.005f);
+        proc_.applyExtendedSettings(s);
+        applyThemeAndPrefs();
+        if (kbChanged || hoverChanged || scaleChanged)
+            updateWindowDimensions();
+    };
+    cb.onSaveDefaults  = [this]() { proc_.saveDefaultSettings(); };
+    cb.onLoadScala     = [this](const juce::File& f) { proc_.loadScalaFile(f); };
+    cb.onLoadKbm       = [this](const juce::File& f) { proc_.loadKbmFile(f); };
+    cb.onLoadTun       = [this](const juce::File& f) { proc_.loadTunFile(f); };
+    cb.onResetTuning   = [this]() { proc_.resetMicrotuning(); };
+    cb.onSaveCcProfile = [this](const juce::File& f) { proc_.midiCc().saveProfile(f); };
+    cb.onLoadCcProfile = [this](const juce::File& f) { proc_.midiCc().loadProfile(f); };
+    cb.onClose         = [this]() { closeSettingsDialog(); };
+
+    const auto hwInfo = proc_.buildHardwareRomInfo(
+        [this]() { browseForRomOrCart(); },
+        [this]() { browseBackupNvram(); },
+        [this]() { browseRestoreNvram(); });
+
+    settingsDrawer_ = std::make_unique<suite::ExtendedSettingsDialog>(
+        proc_.extendedSettings(), &proc_.midiCc(), &proc_.mtsClient(), hwInfo, std::move(cb), "OpenAM-CZ1");
+    settingsDrawer_->setTheme(suite::ToolbarTheme::forTheme(proc_.extendedSettings().theme, cz1_ui::Palette::kTurquoise));
+    rootCanvas_.addAndMakeVisible(*settingsDrawer_);
+    settingsDrawer_->toFront(true);
+    updateWindowDimensions();
+}
+
+void OpenAMCZ1Editor::closeSettingsDialog() {
+    if (settingsDrawer_)
+        settingsDrawer_->setVisible(false);
+}
+
+void OpenAMCZ1Editor::browseForRomOrCart() {
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Select CZ-1 Firmware ROMs or RC-10 / RC-30 Cartridge (.zip or .bin)",
+        juce::File{}, "*.zip;*.bin;*.rom");
+    juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
+    fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
+            const auto res = fc.getResult();
+            if (res == juce::File{})
+                return;
+            juce::String msg;
+            safe->proc_.loadRomOrCartridgeFile(res, msg);
+            if (safe->browserDrawer_ && safe->browserDrawer_->isVisible()) {
+                safe->closePatchBrowser();
+                safe->openPatchBrowser();
+            }
+            if (safe->settingsDrawer_ && safe->settingsDrawer_->isVisible())
+                safe->openSettingsDialog();
+            safe->syncUiNow();
+        });
+}
+
+void OpenAMCZ1Editor::browseImportSysex() {
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Import CZ-1 / CZ-101 SysEx or Cartridge Image (.syx / .bin / .zip)",
+        juce::File{}, "*.syx;*.bin;*.zip");
+    juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
+    fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
+            const auto res = fc.getResult();
+            if (res == juce::File{})
+                return;
+            juce::String msg;
+            safe->proc_.importSysexOrCartFile(res, msg);
+            safe->syncUiNow();
+        });
+}
+
+void OpenAMCZ1Editor::browseExportSysex() {
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Export Active CZ-1 Tone as 296-Byte Hardware SysEx (.syx)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+            .getChildFile(juce::File::createLegalFileName(proc_.currentPatchName()) + ".syx"),
+        "*.syx");
+    juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
+    fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& fc) {
+            if (safe == nullptr)
+                return;
+            const auto res = fc.getResult();
+            if (res != juce::File{})
+                safe->proc_.exportCurrentPatchSysex(res, true);
+        });
+}
+
+void OpenAMCZ1Editor::browseBackupNvram() {
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Backup CZ-1 Hardware NVRAM (24 KB)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("OpenAM-CZ1_NVRAM.bin"),
+        "*.bin");
+    juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
+    fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& fc) {
+            if (safe != nullptr && fc.getResult() != juce::File{})
+                safe->proc_.backupNvram(fc.getResult());
+        });
+}
+
+void OpenAMCZ1Editor::browseRestoreNvram() {
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Restore CZ-1 Hardware NVRAM (24 KB)", juce::File{}, "*.bin");
+    juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
+    fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe](const juce::FileChooser& fc) {
+            if (safe != nullptr && fc.getResult() != juce::File{})
+                safe->proc_.restoreNvram(fc.getResult());
+        });
+}
+
+} // namespace cz1_plugin

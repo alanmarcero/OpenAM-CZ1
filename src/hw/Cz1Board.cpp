@@ -1,0 +1,731 @@
+// SPDX-License-Identifier: MPL-2.0
+#include "hw/Cz1Board.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace cz1 {
+
+Cz1Board::Cz1Board() {
+    for (int i = 0; i < 64; ++i)
+        volumeLut_[static_cast<size_t>(i)] = std::pow(2.0f, static_cast<float>(i) / 63.0f) - 1.0f;
+
+    keyMatrix_.fill(0xFFu);
+    keyMatrix_[11] = 0xEFu; // KC11 bit 4 = 0 -> Memory Protect OFF (MainROM 0x51BA)
+    cartRam_.fill(0xFFu);
+    midiTxBuf_.reserve(1024);
+    wireBuses();
+    prepare(48000.0);
+}
+
+void Cz1Board::prepare(double hostSampleRate) noexcept {
+    hostSampleRate_ = std::max(8000.0, hostSampleRate);
+    chorus_.prepare(Upd933::kNativeSampleRate);
+    resampPhase_ = 0.0;
+    prev40kL_ = prev40kR_ = curr40kL_ = curr40kR_ = 0.0f;
+}
+
+void Cz1Board::wireBuses() {
+    // Main CPU (uPD7810 @ 15 MHz)
+    mainCpu_.onMemRead  = [this](uint16_t addr) { return mainMemRead(addr); };
+    mainCpu_.onMemWrite = [this](uint16_t addr, uint8_t d) { mainMemWrite(addr, d); };
+    mainCpu_.onPortRead = [this](CpuUpd7810::Port port) -> uint8_t {
+        if (port == CpuUpd7810::Port::A) {
+            uint8_t d = 0xFFu;
+            // HD44780 drives data bus only when Enable (~PB.7) and RW (PB.6) are active
+            if (((~mainPbOut_) & 0x80u) != 0 && (mainPbOut_ & 0x40u) != 0)
+                d &= lcd_.readDataBus();
+            // Cartridge drives data bus when /CART_OE (PB.2) is active-low
+            if ((mainPbOut_ & 0x04u) == 0 && cartSlot_ != CartridgeSlot::None) {
+                const uint16_t ca = static_cast<uint16_t>(cartAddr_ & 0x3FFFu);
+                if (cartSlot_ == CartridgeSlot::Rc10)      d &= cartRc10_[ca];
+                else if (cartSlot_ == CartridgeSlot::Rc30) d &= cartRc30_[ca];
+                else                                       d &= cartRam_[ca];
+            }
+            return d;
+        }
+        if (port == CpuUpd7810::Port::B) {
+            return static_cast<uint8_t>((syncFlag_ ? 0x01u : 0x00u) | 0xFEu);
+        }
+        if (port == CpuUpd7810::Port::C) {
+            uint8_t v = 0xCFu;
+            if (cont49_) v |= 0x10u;
+            if (sync49_) v |= 0x20u;
+            return v;
+        }
+        return 0xFFu;
+    };
+    mainCpu_.onPortWrite = [this](CpuUpd7810::Port port, uint8_t d) {
+        if (port == CpuUpd7810::Port::A) {
+            lcd_.setDataBus(d);
+            mainPaOut_ = d;
+            return;
+        }
+        if (port == CpuUpd7810::Port::B) {
+            if ((d ^ mainPbOut_) & 0x04u)
+                subCpu_.setIrqLine(CpuUpd7810::IrqLine::Int1, (d & 0x04u) != 0);
+
+            // Writable RA-6 RAM cartridge strobe (RC-10 and RC-30 are read-only ROM cartridges)
+            if ((d & 0x10u) != 0 && (mainPbOut_ & 0x10u) == 0 && (mainPbOut_ & 0x40u) != 0) {
+                if (cartSlot_ == CartridgeSlot::CustomRam)
+                    cartRam_[cartAddr_ & 0x3FFFu] = mainPaOut_;
+            }
+
+            const bool eHigh = ((~d) & 0x80u) != 0;
+            const bool rw    = (d & 0x40u) != 0;
+            const bool rs    = (d & 0x20u) != 0;
+            lcd_.setPins(rs, rw, eHigh);
+
+            const uint8_t prevPb = mainPbOut_;
+            mainPbOut_ = d;
+            // When MainCPU drops PB.1 from 1 -> 0 in INTF2 ISR, advance HLE keybed scanner to Byte 2
+            if ((prevPb & 0x02u) != 0 && (d & 0x02u) == 0 && keyPhase_ == 2)
+                sync49_ = 1;
+            return;
+        }
+        if (port == CpuUpd7810::Port::C) {
+            mainPcOut_ = d;
+        }
+    };
+    mainCpu_.onAdcRead = [this](uint8_t ch) -> uint8_t {
+        if (ch == 0) return anPitchWheel_;
+        if (ch == 1) return anModWheel_;
+        if (ch == 2) return anAftertouch_;
+        return 0x80u;
+    };
+    mainCpu_.onSerialTxByte = [this](uint8_t b) {
+        if (midiTxBuf_.size() < 32768u)
+            midiTxBuf_.push_back(b);
+        // Immediately satisfy serial TX empty interrupt so multi-byte MIDI/SysEx dumps run without blocking
+        mainCpu_.state().irr |= CpuUpd7810::kIntFST;
+    };
+
+    // Sub CPU (uPD7810 @ 15 MHz)
+    subCpu_.onMemRead  = [this](uint16_t addr) { return subMemRead(addr); };
+    subCpu_.onMemWrite = [this](uint16_t addr, uint8_t d) { subMemWrite(addr, d); };
+    subCpu_.onPortRead = [this](CpuUpd7810::Port port) -> uint8_t {
+        if (port == CpuUpd7810::Port::B) {
+            // Active-low /RQ0 on PB0 and /RQ1 on PB1
+            uint8_t v = 0xFCu;
+            if (!asic_[0].irqAsserted()) v |= 0x01u;
+            if (!asic_[1].irqAsserted()) v |= 0x02u;
+            return v;
+        }
+        if (port == CpuUpd7810::Port::C) {
+            uint8_t v = 0xF9u;
+            if (syncFlag_)               v |= 0x02u;
+            if (mainPbOut_ & 0x08u)      v |= 0x04u;
+            return v;
+        }
+        return 0xFFu;
+    };
+    subCpu_.onPortWrite = [this](CpuUpd7810::Port port, uint8_t d) {
+        if (port == CpuUpd7810::Port::A) {
+            if ((d & 0x80u) == 0)
+                activeToneLed_ = static_cast<int>((d >> 4) & 0x07u);
+            return;
+        }
+        if (port == CpuUpd7810::Port::B) {
+            subPbOut_ = d;
+            const bool idHigh  = (d & 0x20u) != 0;
+            const bool cs0High = (d & 0x04u) != 0;
+            const bool cs1High = (d & 0x08u) != 0;
+            asicMute_ = (d & 0x40u) != 0;
+            asic_[0].setIrqDisable(idHigh);
+            asic_[1].setIrqDisable(idHigh);
+            asic_[0].setChipSelect(cs0High);
+            asic_[1].setChipSelect(cs1High);
+            refreshSubAsicIrq();
+            return;
+        }
+        if (port == CpuUpd7810::Port::C) {
+            if ((d & 0x01u) == 0)
+                activeBankLed_ = static_cast<int>((d >> 5) & 0x07u);
+        }
+    };
+
+    asic_[0].onIrqChanged = [this](bool) { refreshSubAsicIrq(); };
+    asic_[1].onIrqChanged = [this](bool) { refreshSubAsicIrq(); };
+    asic_[0].setNoiseSeed(0x1ACEB00Cu);
+    asic_[1].setNoiseSeed(0x5BD1E995u);
+}
+
+void Cz1Board::refreshSubAsicIrq() noexcept {
+    const bool anyIrq = asic_[0].irqAsserted() || asic_[1].irqAsserted();
+    subCpu_.setIrqLine(CpuUpd7810::IrqLine::Int2, anyIrq);
+}
+
+uint8_t Cz1Board::mainMemRead(uint16_t addr) const noexcept {
+    if (addr < 0x8000u)
+        return mainRom_[addr];
+    if (addr < 0xA000u)
+        return mainRam_[addr - 0x8000u];
+    if (addr >= 0xC000u && addr < 0xE000u) {
+        const uint8_t reg = static_cast<uint8_t>(addr & 0x0Fu);
+        if (reg == 0x02u)
+            return subToMain_;
+        if (reg == 0x04u) {
+            const uint8_t row = static_cast<uint8_t>(mainPaOut_ & 0x0Fu);
+            if (row == 12u) {
+                // bit 0: active-low cartridge sense (0 = inserted, 1 = empty)
+                // bit 1: 1 = CZ-1 keyboard model (0 = MZ-1 rack)
+                const uint8_t cartBit = (cartSlot_ != CartridgeSlot::None) ? 0x00u : 0x01u;
+                return static_cast<uint8_t>(0xFCu | 0x02u | cartBit);
+            }
+            return keyMatrix_[row];
+        }
+        if (reg == 0x0Du) {
+            auto* self = const_cast<Cz1Board*>(this);
+            const uint8_t out = static_cast<uint8_t>(~self->keyCurByte_);
+            if (self->keyPhase_ == 1) {
+                // Load Byte 2 (velocity) immediately and keep sync49_ = 1 (PB.1 is held-key gate, not byte strobe!)
+                if (self->keyTail_ != self->keyHead_) {
+                    self->keyCurByte_ = self->keyFifo_[self->keyTail_];
+                    self->keyTail_ = (self->keyTail_ + 1u) & (kKeyFifoSize - 1u);
+                } else {
+                    self->keyCurByte_ = 0;
+                }
+                self->keyPhase_ = 2;
+                self->sync49_ = 1;
+            } else if (self->keyPhase_ == 2) {
+                if (self->keyTail_ != self->keyHead_) {
+                    // Chain next 2-byte key packet while cont49_ stays 0 (0x714E loops back to 0x7110)
+                    self->keyCurByte_ = self->keyFifo_[self->keyTail_];
+                    self->keyTail_ = (self->keyTail_ + 1u) & (kKeyFifoSize - 1u);
+                    self->keyPhase_ = 1;
+                    self->cont49_ = 0;
+                    self->sync49_ = 1;
+                } else {
+                    self->keyPhase_ = 0;
+                    self->cont49_ = 1;
+                    self->sync49_ = 1;
+                    self->mainCpu_.setIrqLine(CpuUpd7810::IrqLine::Int2, false);
+                }
+            }
+            return out;
+        }
+    }
+    return 0xFFu;
+}
+
+void Cz1Board::mainMemWrite(uint16_t addr, uint8_t data) noexcept {
+    if (addr >= 0x8000u && addr < 0xA000u) {
+        mainRam_[addr - 0x8000u] = data;
+        return;
+    }
+    if (addr >= 0xB000u && addr < 0xC000u) {
+        volumeReg_ = data;
+        return;
+    }
+    if (addr >= 0xC000u && addr < 0xE000u) {
+        const uint8_t reg = static_cast<uint8_t>(addr & 0x0Fu);
+        switch (reg) {
+            case 0x00u:
+                mainToSub_[0] = data;
+                syncFlag_ = 1;
+                return;
+            case 0x01u:
+                mainToSub_[1] = data;
+                return;
+            case 0x05u:
+                syncFlag_ = 0;
+                return;
+            case 0x06u:
+                mainCpu_.setIrqLine(CpuUpd7810::IrqLine::Int1, false);
+                return;
+            case 0x07u: case 0x08u: case 0x09u: case 0x0Au: case 0x0Bu:
+                ledLatches_[reg - 0x07u] = data;
+                return;
+            case 0x0Cu:
+                stereoReg_ = data;
+                return;
+            case 0x0Eu:
+                cartAddr_ = static_cast<uint16_t>((cartAddr_ & 0x3F00u) | (uint8_t(~data)));
+                return;
+            case 0x0Fu:
+                cartAddr_ = static_cast<uint16_t>((cartAddr_ & 0x00FFu) | ((uint16_t(~data) & 0x3Fu) << 8));
+                return;
+            default:
+                return;
+        }
+    }
+}
+
+uint8_t Cz1Board::subMemRead(uint16_t addr) noexcept {
+    if (addr < 0x4000u)
+        return subRom_[addr];
+    if (addr < 0x8000u)
+        return subRam_[addr - 0x4000u];
+    if (addr < 0xA000u)
+        return static_cast<uint8_t>(asic_[0].read() & asic_[1].read());
+    if (addr < 0xC000u)
+        return mainToSub_[1];
+    if (addr < 0xE000u) {
+        syncFlag_ = 0;
+        return mainToSub_[0];
+    }
+    return 0xFFu;
+}
+
+void Cz1Board::subMemWrite(uint16_t addr, uint8_t data) noexcept {
+    if (addr >= 0x4000u && addr < 0x8000u) {
+        subRam_[addr - 0x4000u] = data;
+        return;
+    }
+    if (addr >= 0x8000u && addr < 0xA000u) {
+        asic_[0].write(data);
+        asic_[1].write(data);
+        refreshSubAsicIrq();
+        return;
+    }
+    if (addr >= 0xA000u && addr < 0xC000u) {
+        subToMain_ = data;
+        return;
+    }
+    if (addr >= 0xC000u && addr < 0xE000u) {
+        mainCpu_.setIrqLine(CpuUpd7810::IrqLine::Int1, true);
+    }
+}
+
+bool Cz1Board::loadRoms(const Cz1RomSet& roms, bool coldBootInitialize) {
+    if (!roms.hasSystemRoms())
+        return false;
+    mainRom_ = roms.mainRom;
+    subRom_  = roms.subRom;
+    hasRc10_ = roms.rc10Info.present;
+    hasRc30_ = roms.rc30Info.present;
+    if (hasRc10_) cartRc10_ = roms.cartRc10;
+    if (hasRc30_) cartRc30_ = roms.cartRc30;
+    if (roms.customCartInfo.present) cartRam_ = roms.cartCustom;
+
+    romsLoaded_ = true;
+    hasFormattedSnapshot_ = false;
+    reset(coldBootInitialize);
+    return true;
+}
+
+void Cz1Board::selectCartridge(CartridgeSlot slot, const uint8_t* custom16k) {
+    if (slot == CartridgeSlot::Rc10 && !hasRc10_) {
+        cartSlot_ = CartridgeSlot::None;
+        return;
+    }
+    if (slot == CartridgeSlot::Rc30 && !hasRc30_) {
+        cartSlot_ = CartridgeSlot::None;
+        return;
+    }
+    if (slot == CartridgeSlot::CustomRam && custom16k != nullptr)
+        std::memcpy(cartRam_.data(), custom16k, 0x4000u);
+    cartSlot_ = slot;
+}
+
+void Cz1Board::reset(bool runSystemInitialize) {
+    mainCpu_.reset();
+    subCpu_.reset();
+    asic_[0].reset();
+    asic_[1].reset();
+    lcd_.reset();
+    chorus_.reset();
+
+    mainToSub_[0] = mainToSub_[1] = 0;
+    subToMain_ = 0;
+    syncFlag_ = 0;
+    subCycleDebt_ = 0;
+    mainPaOut_ = mainPbOut_ = mainPcOut_ = subPbOut_ = 0xFFu;
+    keyMatrix_.fill(0xFFu);
+    keyMatrix_[11] = 0xEFu; // KC11 bit 4 = 0 -> Memory Protect OFF (MainROM 0x51BA)
+    ledLatches_.fill(0);
+    anPitchWheel_ = 0x80u;
+    anModWheel_ = 0x00u;
+    anAftertouch_ = 0xFFu;
+    volumeReg_ = 0x00u;
+    stereoReg_ = 0x00u;
+    asicMute_ = false;
+    cartAddr_ = 0;
+
+    keyHead_ = keyTail_ = 0;
+    keyPhase_ = 0;
+    cont49_ = 1;
+    sync49_ = 1;
+    keyHeld_.fill(false);
+    midiRxHead_ = midiRxTail_ = 0;
+    midiRxCooldownStates_ = 0;
+    midiTxBuf_.clear();
+
+    if (!romsLoaded_)
+        return;
+
+    if (runSystemInitialize) {
+        if (hasFormattedSnapshot_) {
+            mainRam_ = formattedMainRam_;
+            subRam_  = formattedSubRam_;
+            for (int chunk = 0; chunk < 24; ++chunk) {
+                stepNativeSamples(4000);
+                if (!asicMute_ && chunk >= 8)
+                    break;
+            }
+            stepNativeSamples(4000);
+            midiTxBuf_.clear();
+            return;
+        }
+
+        mainRam_.fill(0x00u);
+        subRam_.fill(0x00u);
+
+        // Hold INITIALIZE (KC7 bit 0) across power-on, then press YES (KC4 bit 1) to let the
+        // authentic factory ROM format MainRAM + SubRAM (all 64 internal RAM tones + op memories)!
+        setButton(Cz1Button::Initialize, true);
+        stepNativeSamples(14000);
+        setButton(Cz1Button::CursorRight, true); // YES
+        stepNativeSamples(16000);
+        setButton(Cz1Button::CursorRight, false);
+        setButton(Cz1Button::Initialize, false);
+
+        // Step past the ~1.5 s "SYSTEM INITIALIZED !!" banner until firmware enters normal play loop
+        for (int chunk = 0; chunk < 40; ++chunk) {
+            stepNativeSamples(4000);
+            const std::string scr = lcd_.toString();
+            if (scr.find("INITIALIZE") == std::string::npos && !asicMute_)
+                break;
+        }
+        stepNativeSamples(4000);
+
+        // Enable MIDI System Exclusive reception by default (MainROM 0x2FB2 checks (V:40h) bit 2 == 0)
+        mainRam_[0x0040] &= static_cast<uint8_t>(~0x04u);
+        mainCpu_.state().iram[0x40] &= static_cast<uint8_t>(~0x04u);
+
+        formattedMainRam_ = mainRam_;
+        formattedSubRam_  = subRam_;
+        hasFormattedSnapshot_ = true;
+        midiTxBuf_.clear();
+    } else {
+        for (int chunk = 0; chunk < 24; ++chunk) {
+            stepNativeSamples(4000);
+            if (!asicMute_ && chunk >= 8)
+                break;
+        }
+        stepNativeSamples(4000);
+        mainRam_[0x0040] &= static_cast<uint8_t>(~0x04u);
+        mainCpu_.state().iram[0x40] &= static_cast<uint8_t>(~0x04u);
+        midiTxBuf_.clear();
+    }
+}
+
+void Cz1Board::pumpKeyScanner() noexcept {
+    if (keyPhase_ != 0 || keyTail_ == keyHead_)
+        return;
+    // Wait until MainCPU has initialized its key ring buffer pointers at 0x8150..0x8153 and unmasked INTF2
+    if ((mainCpu_.state().mkl & 0x10u) != 0 || mainCpu_.state().iff == 0)
+        return;
+
+    keyCurByte_ = keyFifo_[keyTail_];
+    keyTail_ = (keyTail_ + 1u) & (kKeyFifoSize - 1u);
+    keyPhase_ = 1;
+    cont49_ = 0;
+    sync49_ = 1;
+    mainCpu_.setIrqLine(CpuUpd7810::IrqLine::Int2, false);
+    mainCpu_.setIrqLine(CpuUpd7810::IrqLine::Int2, true);
+}
+
+void Cz1Board::pumpMidiRx() noexcept {
+    if (midiRxCooldownStates_ > 0 || midiRxTail_ == midiRxHead_)
+        return;
+    // Deliver next MIDI byte once MainCPU enables UART RX (SMH bit 3) and unmasks INTSR (MKH bit 1 == 0)
+    const auto& st = mainCpu_.state();
+    if ((st.smh & 0x08u) == 0 || (st.mkh & 0x02u) != 0 || (st.irr & CpuUpd7810::kIntFSR) != 0)
+        return;
+
+    const uint8_t byte = midiRxBuf_[midiRxTail_];
+    midiRxTail_ = (midiRxTail_ + 1u) & (kMidiRxCap - 1u);
+    mainCpu_.injectSerialRxByte(byte);
+    // 31,250 baud = 320 us/byte = 1,600 machine states @ 5 MHz (use 900 states for snappy SysEx while safe for ISR)
+    midiRxCooldownStates_ = 900;
+}
+
+void Cz1Board::tickOne40kFrame(float& outL, float& outR) noexcept {
+    if (!romsLoaded_) {
+        outL = outR = 0.0f;
+        return;
+    }
+
+    pumpKeyScanner();
+
+    int mainStates = 0;
+    while (mainStates < kStatesPer40kHz) {
+        pumpMidiRx();
+        const int dm = mainCpu_.step();
+        mainStates += dm;
+        if (midiRxCooldownStates_ > 0)
+            midiRxCooldownStates_ = std::max(0, midiRxCooldownStates_ - dm);
+
+        subCycleDebt_ += dm;
+        while (subCycleDebt_ > 0)
+            subCycleDebt_ -= subCpu_.step();
+    }
+
+    const int16_t raw0 = asic_[0].tickSample();
+    const int16_t raw1 = asic_[1].tickSample();
+    if (asicMute_) {
+        outL = outR = 0.0f;
+        return;
+    }
+
+    const float vca = volumeLut_[static_cast<size_t>((~volumeReg_) & 0x3Fu)];
+    constexpr float kNorm = 1.0f / 18000.0f;
+    const float s0 = static_cast<float>(raw0) * kNorm * vca;
+    const float s1 = static_cast<float>(raw1) * kNorm * vca;
+
+    // 0xC00C stereo_w:
+    // bit 0: chip #0 routing (0 = center, 1 = hard left)
+    // bit 1: chip #1 routing (0 = center, 1 = hard right)
+    // bit 2: center stereo chorus (0 = ON, 1 = OFF)
+    float center = 0.0f, dirL = 0.0f, dirR = 0.0f;
+    if (stereoReg_ & 0x01u) dirL += s0; else center += s0;
+    if (stereoReg_ & 0x02u) dirR += s1; else center += s1;
+    const bool chorusOn = (stereoReg_ & 0x04u) == 0;
+
+    float rawL = 0.0f, rawR = 0.0f;
+    chorus_.processSample(center, dirL, dirR, chorusOn, 0.70f, rawL, rawR);
+
+    constexpr float kDcR = 0.99945f;
+    dcOutL_ = rawL - dcInL_ + kDcR * dcOutL_;
+    dcInL_  = rawL;
+    dcOutR_ = rawR - dcInR_ + kDcR * dcOutR_;
+    dcInR_  = rawR;
+
+    outL = dcOutL_;
+    outR = dcOutR_;
+}
+
+void Cz1Board::stepNativeSamples(int numNativeSamples) noexcept {
+    float l = 0.0f, r = 0.0f;
+    for (int i = 0; i < numNativeSamples; ++i)
+        tickOne40kFrame(l, r);
+    prev40kL_ = curr40kL_ = l;
+    prev40kR_ = curr40kR_ = r;
+}
+
+void Cz1Board::renderFrames(float* outL, float* outR, int numFrames) noexcept {
+    if (numFrames <= 0)
+        return;
+    if (!romsLoaded_) {
+        std::fill_n(outL, numFrames, 0.0f);
+        std::fill_n(outR, numFrames, 0.0f);
+        return;
+    }
+
+    const double step = Upd933::kNativeSampleRate / hostSampleRate_;
+    for (int i = 0; i < numFrames; ++i) {
+        resampPhase_ += step;
+        while (resampPhase_ >= 1.0) {
+            resampPhase_ -= 1.0;
+            prev40kL_ = curr40kL_;
+            prev40kR_ = curr40kR_;
+            tickOne40kFrame(curr40kL_, curr40kR_);
+        }
+        const float frac = static_cast<float>(resampPhase_);
+        outL[i] = prev40kL_ + (curr40kL_ - prev40kL_) * frac;
+        outR[i] = prev40kR_ + (curr40kR_ - prev40kR_) * frac;
+    }
+}
+
+void Cz1Board::setButton(Cz1Button btn, bool pressed) noexcept {
+    if (btn == Cz1Button::PresetSelect) {
+        // On CZ-1, PRESET vs INTERNAL vs CARTRIDGE cycles or uses Cartridge/Bank buttons;
+        // if Cartridge mode is active, tapping Cartridge exits to Preset/Internal.
+        if (pressed && (ledLatches_[2] & 0x20u) != 0)
+            setButton(Cz1Button::CartridgeSelect, true);
+        else if (!pressed)
+            setButton(Cz1Button::CartridgeSelect, false);
+        return;
+    }
+    if (btn == Cz1Button::InternalSelect) {
+        setButton(Cz1Button::BankE, pressed);
+        return;
+    }
+
+    const uint8_t idx = static_cast<uint8_t>(btn);
+    if (idx >= 64u)
+        return;
+    // Buttons 0..63 map 6-per-row across KC0..KC10 (rows 0..10, bits 0..5), and 60..63 map to KC11 bits 0..3
+    uint8_t row = 0;
+    uint8_t bit = 0;
+    if (idx < 66u) {
+        row = static_cast<uint8_t>(idx / 6u);
+        bit = static_cast<uint8_t>(idx % 6u);
+    }
+    if (row >= 12u)
+        return;
+    if (pressed)
+        keyMatrix_[row] &= static_cast<uint8_t>(~(1u << bit));
+    else
+        keyMatrix_[row] |= static_cast<uint8_t>(1u << bit);
+}
+
+void Cz1Board::tapButton(Cz1Button btn, int hold40kSamples, int post40kSamples) noexcept {
+    setButton(btn, true);
+    stepNativeSamples(hold40kSamples);
+    setButton(btn, false);
+    stepNativeSamples(post40kSamples);
+}
+
+void Cz1Board::keyOn(uint8_t midiNote, uint8_t velocity) noexcept {
+    if (velocity == 0) {
+        keyOff(midiNote);
+        return;
+    }
+    const uint8_t clamped = std::clamp<uint8_t>(midiNote, 17u, 113u);
+    keyHeld_[clamped & 0x7Fu] = true;
+    const size_t next1 = (keyHead_ + 1u) & (kKeyFifoSize - 1u);
+    const size_t next2 = (next1 + 1u) & (kKeyFifoSize - 1u);
+    if (next1 == keyTail_ || next2 == keyTail_)
+        return;
+
+    const uint8_t b1 = static_cast<uint8_t>(0x80u | ((0x71u - clamped) & 0x7Fu));
+    const uint8_t b2 = static_cast<uint8_t>(std::clamp<int>(velocity >> 1, 1, 63));
+    keyFifo_[keyHead_] = b1;
+    keyFifo_[next1]    = b2;
+    keyHead_ = next2;
+}
+
+void Cz1Board::keyOff(uint8_t midiNote) noexcept {
+    const uint8_t clamped = std::clamp<uint8_t>(midiNote, 17u, 113u);
+    keyHeld_[clamped & 0x7Fu] = false;
+    const size_t next1 = (keyHead_ + 1u) & (kKeyFifoSize - 1u);
+    const size_t next2 = (next1 + 1u) & (kKeyFifoSize - 1u);
+    if (next1 == keyTail_ || next2 == keyTail_)
+        return;
+
+    const uint8_t b1 = static_cast<uint8_t>((0x71u - clamped) & 0x7Fu);
+    keyFifo_[keyHead_] = b1;
+    keyFifo_[next1]    = 0x00u;
+    keyHead_ = next2;
+}
+
+void Cz1Board::setPitchBend14(int value14) noexcept {
+    const int clamped = std::clamp(value14, 0, 16383);
+    anPitchWheel_ = static_cast<uint8_t>(clamped >> 6);
+}
+
+void Cz1Board::setModWheel7(int value7) noexcept {
+    const int clamped = std::clamp(value7, 0, 127);
+    anModWheel_ = static_cast<uint8_t>((clamped * 255) / 127);
+}
+
+void Cz1Board::setAftertouch7(int value7) noexcept {
+    const int clamped = std::clamp(value7, 0, 127);
+    anAftertouch_ = static_cast<uint8_t>(255 - (clamped * 255) / 127);
+}
+
+void Cz1Board::setSustainPedal(bool down) noexcept {
+    if (down)
+        keyMatrix_[11] &= static_cast<uint8_t>(~0x20u);
+    else
+        keyMatrix_[11] |= 0x20u;
+}
+
+void Cz1Board::setMemoryProtect(bool protectOn) noexcept {
+    // Verified at MainROM 0x51BA (ONI A, 10h): bit 4 == 1 is PROTECTED, bit 4 == 0 is WRITABLE
+    if (protectOn)
+        keyMatrix_[11] |= 0x10u;
+    else
+        keyMatrix_[11] &= static_cast<uint8_t>(~0x10u);
+}
+
+void Cz1Board::allNotesOff() noexcept {
+    setSustainPedal(false);
+    for (uint8_t n = 17; n <= 113; ++n) {
+        if (keyHeld_[n])
+            keyOff(n);
+    }
+    // Also send MIDI All Notes Off on basic channel 1 so any MIDI-triggered voices release
+    const uint8_t cc123[3] = { 0xB0u, 123u, 0u };
+    pushMidiBytes(cc123, 3);
+}
+
+void Cz1Board::allSoundOff() noexcept {
+    allNotesOff();
+    // Silence all 16 ASIC DCA envelopes immediately while letting firmware catch up
+    for (int c = 0; c < 2; ++c) {
+        for (uint8_t v = 0; v < 8; ++v)
+            asic_[static_cast<size_t>(c)].writeRegister16(v, 0xFF80u); // instant down to 0 + sustain
+    }
+    chorus_.reset();
+    prev40kL_ = prev40kR_ = curr40kL_ = curr40kR_ = 0.0f;
+    dcInL_ = dcOutL_ = dcInR_ = dcOutR_ = 0.0f;
+}
+
+void Cz1Board::pushMidiBytes(const uint8_t* bytes, size_t len) noexcept {
+    if (bytes == nullptr)
+        return;
+    for (size_t i = 0; i < len; ++i) {
+        const size_t next = (midiRxHead_ + 1u) & (kMidiRxCap - 1u);
+        if (next == midiRxTail_)
+            break;
+        midiRxBuf_[midiRxHead_] = bytes[i];
+        midiRxHead_ = next;
+    }
+}
+
+void Cz1Board::popMidiOutBytes(std::vector<uint8_t>& out) noexcept {
+    out.clear();
+    out.swap(midiTxBuf_);
+}
+
+RawCz1Tone Cz1Board::readActiveEditTone() const noexcept {
+    // Verified at MainROM 0x173F..0x1748: Edit buffer lives at MainRAM 0x8880 (offset 0x0880) + name at 0x8D50 (0x0D50)
+    RawCz1Tone t{};
+    std::memcpy(t.tone.data(), mainRam_.data() + 0x0880u, 128u);
+    std::memcpy(t.name.data(), mainRam_.data() + 0x0D50u, 16u);
+    return t;
+}
+
+void Cz1Board::writeInternalRamTone(int slot0to63, const RawCz1Tone& tone) noexcept {
+    const size_t idx = static_cast<size_t>(std::clamp(slot0to63, 0, 63));
+    std::memcpy(subRam_.data() + idx * 128u, tone.tone.data(), 128u);
+    std::memcpy(mainRam_.data() + 0x0900u + idx * 16u, tone.name.data(), 16u);
+}
+
+RawCz1Tone Cz1Board::readInternalRamTone(int slot0to63) const noexcept {
+    const size_t idx = static_cast<size_t>(std::clamp(slot0to63, 0, 63));
+    RawCz1Tone t{};
+    std::memcpy(t.tone.data(), subRam_.data() + idx * 128u, 128u);
+    std::memcpy(t.name.data(), mainRam_.data() + 0x0900u + idx * 16u, 16u);
+    return t;
+}
+
+void Cz1Board::applyToneViaSysex(const RawCz1Tone& tone) noexcept {
+    // Also mirror directly into Edit Buffer (0x8880 / 0x8D50) and send 0x60 edit-buffer SysEx
+    const uint8_t basicCh = static_cast<uint8_t>(mainRam_[0x0041] & 0x0Fu);
+    const auto syx = encodeSingleSysex(tone, 0x60u, basicCh, true);
+    pushMidiBytes(syx.data(), syx.size());
+}
+
+std::vector<uint8_t> Cz1Board::saveNvram() const {
+    std::vector<uint8_t> out(0x2000u + 0x4000u);
+    std::memcpy(out.data(), mainRam_.data(), 0x2000u);
+    std::memcpy(out.data() + 0x2000u, subRam_.data(), 0x4000u);
+    return out;
+}
+
+bool Cz1Board::loadNvram(const uint8_t* data, size_t len) noexcept {
+    if (data == nullptr || len != (0x2000u + 0x4000u))
+        return false;
+    std::memcpy(mainRam_.data(), data, 0x2000u);
+    std::memcpy(subRam_.data(), data + 0x2000u, 0x4000u);
+    return true;
+}
+
+std::array<float, 8> Cz1Board::voiceLevels() const noexcept {
+    std::array<float, 8> lv{};
+    for (int v = 0; v < 4; ++v) {
+        // Each ASIC holds 4 dual-line voices (odd = Line 1, even = Line 2)
+        const uint32_t a0 = std::max(asic_[0].dcaEnv(v * 2 + 1).current, asic_[0].dcaEnv(v * 2).current);
+        const uint32_t a1 = std::max(asic_[1].dcaEnv(v * 2 + 1).current, asic_[1].dcaEnv(v * 2).current);
+        lv[static_cast<size_t>(v)]     = std::clamp(static_cast<float>(a0 >> Upd933::kEnvDcaShift) / 511.0f, 0.0f, 1.0f);
+        lv[static_cast<size_t>(4 + v)] = std::clamp(static_cast<float>(a1 >> Upd933::kEnvDcaShift) / 511.0f, 0.0f, 1.0f);
+    }
+    return lv;
+}
+
+} // namespace cz1
