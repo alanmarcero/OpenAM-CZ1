@@ -5,20 +5,26 @@ namespace cz1_plugin {
 
 namespace {
 
-suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMCZ1Processor& proc,
+suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMCZ1Editor& ed,
+                                                    OpenAMCZ1Processor& proc,
                                                     std::function<void()> onBrowser,
                                                     std::function<void()> onSettings,
                                                     std::function<void(float)> onZoom,
-                                                    std::function<void()> onToggleKb) {
+                                                    std::function<void()> onToggleKb,
+                                                    std::function<void()> onPanicExtra) {
     suite::SuiteToolbar::Callbacks cb;
     cb.onOpenBrowser = std::move(onBrowser);
-    cb.onPrevPatch   = [&proc]() { proc.stepPatch(-1); };
-    cb.onNextPatch   = [&proc]() { proc.stepPatch(1); };
-    cb.onUndo        = [&proc]() { proc.undoEdit(); };
-    cb.onRedo        = [&proc]() { proc.redoEdit(); };
-    cb.onSelectAb    = [&proc](int slot) { proc.selectAbSlot(slot); };
-    cb.onCopyAb      = [&proc]() { proc.copyAbSlot(); };
-    cb.onPanic       = [&proc]() { proc.triggerPanic(); };
+    cb.onPrevPatch   = [&ed, &proc]() { proc.stepPatch(-1); ed.syncUiNow(); };
+    cb.onNextPatch   = [&ed, &proc]() { proc.stepPatch(1); ed.syncUiNow(); };
+    cb.onUndo        = [&ed, &proc]() { proc.undoEdit(); ed.syncUiNow(); };
+    cb.onRedo        = [&ed, &proc]() { proc.redoEdit(); ed.syncUiNow(); };
+    cb.onSelectAb    = [&ed, &proc](int slot) { proc.selectAbSlot(slot); ed.syncUiNow(); };
+    cb.onCopyAb      = [&ed, &proc]() { proc.copyAbSlot(); ed.syncUiNow(); };
+    cb.onPanic       = [&proc, fn = std::move(onPanicExtra)]() {
+        proc.triggerPanic();
+        if (fn)
+            fn();
+    };
     cb.onMasterVolumeChanged = [&proc](float db) {
         auto s = proc.extendedSettings();
         s.rt.masterVolumeDb = db;
@@ -34,10 +40,11 @@ suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMCZ1Processor& proc,
         s.rt.lockMasterSection = locked;
         proc.applyExtendedSettings(s);
     };
-    cb.onTogglePostFx = [&proc]() {
+    cb.onTogglePostFx = [&ed, &proc]() {
         auto s = proc.extendedSettings();
         s.rt.postFx.enabled = !s.rt.postFx.enabled;
         proc.applyExtendedSettings(s);
+        ed.syncUiNow();
     };
     cb.onZoomSelected   = std::move(onZoom);
     cb.onToggleKeyboard = std::move(onToggleKb);
@@ -52,27 +59,13 @@ OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
     : juce::AudioProcessorEditor(&processor),
       proc_(processor),
       toolbar_(makeToolbarCallbacks(
+                   *this,
                    processor,
                    [this]() { openPatchBrowser(); },
                    [this]() { openSettingsDialog(); },
-                   [this](float scale) {
-                       auto s = proc_.extendedSettings();
-                       if (scale < 0.0f) {
-                           const auto area = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()->userArea;
-                           const int baseH = proc_.isKeybedVisible() ? kExpandedHeight : kCollapsedHeight;
-                           s.uiScale = std::clamp(std::min(static_cast<float>(area.getWidth() - 40) / static_cast<float>(kBaseWidth),
-                                                           static_cast<float>(area.getHeight() - 60) / static_cast<float>(baseH)),
-                                                  0.5f, 2.0f);
-                       } else {
-                           s.uiScale = std::clamp(scale, 0.5f, 2.0f);
-                       }
-                       proc_.applyExtendedSettings(s);
-                       updateWindowDimensions();
-                   },
-                   [this]() {
-                       proc_.setKeybedVisible(!proc_.isKeybedVisible());
-                       updateWindowDimensions();
-                   }),
+                   [this](float scale) { setZoomScale(scale); },
+                   [this]() { setKeybedVisible(!proc_.isKeybedVisible()); },
+                   [this]() { bottomDeck_.releaseActiveInputs(); }),
                false, // showMidiDrag (CZ-1 has no arp/seq MIDI clip export)
                true,  // showPostFx
                true), // showKeyboardToggle
@@ -104,6 +97,8 @@ OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
                                      proc_.pushUndoSnapshot(tag);
                                  } }),
       bottomDeck_(processor) {
+    setTitle("OpenAM-CZ1 Synthesizer");
+    setDescription("OpenAM-CZ1 16-Oscillator Phase Distortion Synthesizer");
     setWantsKeyboardFocus(true);
     rootCanvas_.setTitle("OpenAM-CZ1 Main Surface");
     rootCanvas_.setDescription("OpenAM-CZ1 16-Oscillator Phase Distortion Synthesizer");
@@ -122,6 +117,8 @@ OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
     if (std::abs(proc_.extendedSettings().uiScale - 0.85f) < 0.001f)
         proc_.extendedSettings().uiScale = 1.0f;
 
+    setConstrainer(&constrainer_);
+    setResizable(true, true);
     applyThemeAndPrefs();
     updateWindowDimensions();
     syncUiNow(); // Immediate cold-open program name & envelope display [SUITE-035]
@@ -130,8 +127,51 @@ OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
 
 OpenAMCZ1Editor::~OpenAMCZ1Editor() {
     stopTimer();
-    if (auditionHeldNote_ >= 0)
+    if (auditionHeldNote_ >= 0) {
         proc_.sendUiNoteOff(auditionHeldNote_);
+        auditionHeldNote_ = -1;
+    }
+    bottomDeck_.releaseActiveInputs();
+    juce::PopupMenu::dismissAllActiveMenus();
+    fileChooser_.reset();
+    settingsDrawer_.reset();
+    browserDrawer_.reset();
+    tooltipWindow_.reset();
+    setConstrainer(nullptr);
+}
+
+int OpenAMCZ1Editor::currentLogicalHeight() const noexcept {
+    const bool kbVis = proc_.isKeybedVisible();
+    const bool hoverVis = proc_.extendedSettings().hoverBarEnabled;
+    return (kbVis ? kExpandedHeight : kCollapsedHeight)
+         - (hoverVis ? 0 : suite::HoverInfoBar::kBarHeight);
+}
+
+void OpenAMCZ1Editor::setZoomScale(float scale) {
+    auto s = proc_.extendedSettings();
+    if (scale <= 0.0f) {
+        if (const auto* disp = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
+            const auto area = disp->userArea;
+            const int baseH = currentLogicalHeight();
+            s.uiScale = std::clamp(std::min(static_cast<float>(area.getWidth() - 40) / static_cast<float>(kBaseWidth),
+                                            static_cast<float>(area.getHeight() - 60) / static_cast<float>(baseH)),
+                                   0.5f, 2.0f);
+        } else {
+            s.uiScale = 1.0f;
+        }
+    } else {
+        s.uiScale = std::clamp(scale, 0.5f, 2.0f);
+    }
+    proc_.applyExtendedSettings(s);
+    updateWindowDimensions();
+}
+
+void OpenAMCZ1Editor::setKeybedVisible(bool visible) {
+    if (!visible)
+        bottomDeck_.releaseActiveInputs();
+    proc_.setKeybedVisible(visible);
+    updateWindowDimensions();
+    syncUiNow();
 }
 
 void OpenAMCZ1Editor::selectEnvelopeTab(int envIdx) {
@@ -162,22 +202,14 @@ void OpenAMCZ1Editor::applyThemeAndPrefs() {
     toolbar_.setZoomPercent(juce::roundToInt(s.uiScale * 100.0f));
 }
 
-void OpenAMCZ1Editor::updateWindowDimensions() {
+void OpenAMCZ1Editor::layoutRootCanvas() {
     const bool kbVis = proc_.isKeybedVisible();
     const bool hoverVis = proc_.extendedSettings().hoverBarEnabled;
     bottomDeck_.setVisible(kbVis);
     hoverBar_.setVisible(hoverVis);
 
-    const int baseH = (kbVis ? kExpandedHeight : kCollapsedHeight)
-                    - (hoverVis ? 0 : suite::HoverInfoBar::kBarHeight);
-    const float scale = std::clamp(proc_.extendedSettings().uiScale, 0.5f, 2.0f);
-
+    const int baseH = currentLogicalHeight();
     rootCanvas_.setBounds(0, 0, kBaseWidth, baseH);
-    rootCanvas_.setTransform(juce::AffineTransform::scale(scale));
-
-    const int scaledW = juce::roundToInt(static_cast<float>(kBaseWidth) * scale);
-    const int scaledH = juce::roundToInt(static_cast<float>(baseH) * scale);
-    setSize(scaledW, scaledH);
 
     // Lay out children inside rootCanvas_
     int y = 0;
@@ -205,6 +237,31 @@ void OpenAMCZ1Editor::updateWindowDimensions() {
         settingsDrawer_->setBounds(modalArea.reduced(40, 20));
 }
 
+void OpenAMCZ1Editor::updateWindowDimensions() {
+    inResizeGuard_ = true;
+    const int baseH = currentLogicalHeight();
+    const float scale = std::clamp(proc_.extendedSettings().uiScale, 0.5f, 2.0f);
+
+    constrainer_.setFixedAspectRatio(static_cast<double>(kBaseWidth) / static_cast<double>(baseH));
+    constrainer_.setSizeLimits(
+        juce::roundToInt(static_cast<float>(kBaseWidth) * 0.5f),
+        juce::roundToInt(static_cast<float>(baseH) * 0.5f),
+        kBaseWidth * 2,
+        baseH * 2);
+
+    toolbar_.setZoomPercent(juce::roundToInt(scale * 100.0f));
+
+    const int scaledW = juce::roundToInt(static_cast<float>(kBaseWidth) * scale);
+    const int scaledH = juce::roundToInt(static_cast<float>(baseH) * scale);
+    setSize(scaledW, scaledH);
+    inResizeGuard_ = false;
+
+    layoutRootCanvas();
+    const float sx = (getWidth() > 0) ? (static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth)) : scale;
+    const float sy = (getHeight() > 0) ? (static_cast<float>(getHeight()) / static_cast<float>(baseH)) : scale;
+    rootCanvas_.setTransform(juce::AffineTransform::scale(std::min(sx, sy)));
+}
+
 void OpenAMCZ1Editor::paint(juce::Graphics& g) {
     g.fillAll(cz1_ui::Palette::kChassisBot);
 }
@@ -219,6 +276,17 @@ void OpenAMCZ1Editor::paintOverChildren(juce::Graphics& g) {
 }
 
 void OpenAMCZ1Editor::resized() {
+    layoutRootCanvas();
+    const int baseH = currentLogicalHeight();
+    const float sx = (getWidth() > 0) ? (static_cast<float>(getWidth()) / static_cast<float>(kBaseWidth)) : 1.0f;
+    const float sy = (getHeight() > 0) ? (static_cast<float>(getHeight()) / static_cast<float>(baseH)) : 1.0f;
+    const float s = std::min(sx, sy);
+    if (!inResizeGuard_ && getWidth() > 0) {
+        const float clamped = std::clamp(s, 0.5f, 2.0f);
+        proc_.extendedSettings().uiScale = clamped;
+        toolbar_.setZoomPercent(juce::roundToInt(clamped * 100.0f));
+    }
+    rootCanvas_.setTransform(juce::AffineTransform::scale(s));
 }
 
 bool OpenAMCZ1Editor::keyPressed(const juce::KeyPress& key) {
@@ -413,10 +481,13 @@ void OpenAMCZ1Editor::openSettingsDialog() {
         const bool kbChanged = (s.keyboardVisible != proc_.isKeybedVisible());
         const bool hoverChanged = (s.hoverBarEnabled != hoverBar_.isVisible());
         const bool scaleChanged = (std::abs(s.uiScale - proc_.extendedSettings().uiScale) > 0.005f);
+        if (!s.keyboardVisible)
+            bottomDeck_.releaseActiveInputs();
         proc_.applyExtendedSettings(s);
         applyThemeAndPrefs();
         if (kbChanged || hoverChanged || scaleChanged)
             updateWindowDimensions();
+        syncUiNow();
     };
     cb.onSaveDefaults  = [this]() { proc_.saveDefaultSettings(); };
     cb.onLoadScala     = [this](const juce::File& f) { proc_.loadScalaFile(f); };
@@ -513,8 +584,11 @@ void OpenAMCZ1Editor::browseExportSysex() {
     m.addItem(1, "Export Active Single Tone (.syx, 296-byte CZ-1)");
     m.addItem(2, "Export Single Tone Legacy (.syx, 264-byte CZ-101)");
     m.addItem(3, "Export Active 64-Tone Bank (.syx)");
+    juce::Component* anchor = (browserDrawer_ && browserDrawer_->isVisible())
+        ? static_cast<juce::Component*>(browserDrawer_.get())
+        : static_cast<juce::Component*>(&fascia_);
     juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
-    m.showMenuAsync(juce::PopupMenu::Options{},
+    m.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(anchor),
         [safe](int sel) {
             if (safe == nullptr || sel <= 0)
                 return;

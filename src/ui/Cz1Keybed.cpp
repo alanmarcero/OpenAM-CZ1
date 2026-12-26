@@ -63,7 +63,7 @@ void Cz1PerformanceWheel::mouseDrag(const juce::MouseEvent& e) {
         setFromMouseY(e.position.y);
 }
 
-void Cz1PerformanceWheel::mouseUp(const juce::MouseEvent&) {
+void Cz1PerformanceWheel::releaseDrag() {
     if (!dragging_)
         return;
     dragging_ = false;
@@ -78,7 +78,13 @@ void Cz1PerformanceWheel::mouseUp(const juce::MouseEvent&) {
     }
 }
 
-void Cz1PerformanceWheel::mouseDoubleClick(const juce::MouseEvent&) {
+void Cz1PerformanceWheel::mouseUp(const juce::MouseEvent&) {
+    releaseDrag();
+}
+
+void Cz1PerformanceWheel::mouseDoubleClick(const juce::MouseEvent& e) {
+    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+        return;
     if (kind_ == Kind::PitchBend) {
         norm_ = 0.5f;
         proc_.sendUiPitchBend(8192);
@@ -237,12 +243,16 @@ void Cz1Keyboard61::mouseDrag(const juce::MouseEvent& e) {
     }
 }
 
-void Cz1Keyboard61::mouseUp(const juce::MouseEvent&) {
+void Cz1Keyboard61::releaseMouseNote() {
     if (mouseHeldNote_ >= 0) {
         proc_.sendUiNoteOff(mouseHeldNote_);
         mouseHeldNote_ = -1;
         repaint();
     }
+}
+
+void Cz1Keyboard61::mouseUp(const juce::MouseEvent&) {
+    releaseMouseNote();
 }
 
 void Cz1Keyboard61::paint(juce::Graphics& g) {
@@ -313,6 +323,13 @@ void Cz1BottomDeck::syncFromProcessor(const cz1_plugin::UiSnapshot& snap) {
     modWheel_.updateValueNorm(static_cast<float>(snap.modWheel7) / 127.0f);
     atStrip_.updateValueNorm(static_cast<float>(snap.aftertouch7) / 127.0f);
     keyboard_.updateHeldMask(snap.heldNotesLo, snap.heldNotesHi);
+}
+
+void Cz1BottomDeck::releaseActiveInputs() {
+    pitchWheel_.releaseDrag();
+    modWheel_.releaseDrag();
+    atStrip_.releaseDrag();
+    keyboard_.releaseMouseNote();
 }
 
 void Cz1BottomDeck::paint(juce::Graphics& g) {

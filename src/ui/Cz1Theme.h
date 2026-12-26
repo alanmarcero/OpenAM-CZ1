@@ -414,6 +414,8 @@ public:
                 onContextMenu(paramId_, *this);
             return;
         }
+        if (locked_)
+            return;
         auto* p = apvts_.getParameter(paramId_);
         if (p == nullptr)
             return;
@@ -442,7 +444,7 @@ public:
             onUndo(paramId_);
     }
     void mouseDoubleClick(const juce::MouseEvent& e) override {
-        if (e.mods.isPopupMenu() || e.mods.isAltDown())
+        if (e.mods.isPopupMenu() || e.mods.isAltDown() || locked_)
             return;
         if (auto* p = apvts_.getParameter(paramId_)) {
             p->beginChangeGesture();
@@ -452,7 +454,7 @@ public:
         }
     }
     void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override {
-        if (!scrollEnabled_ || w.deltaY == 0.0f)
+        if (!scrollEnabled_ || locked_ || w.deltaY == 0.0f)
             return;
         auto* p = apvts_.getParameter(paramId_);
         if (p == nullptr)
@@ -558,6 +560,8 @@ public:
                 onContextMenu(paramId_, *this);
             return;
         }
+        if (locked_)
+            return;
         if (auto* p = apvts_.getParameter(paramId_)) {
             const float next = (p->getValue() >= 0.5f) ? 0.0f : 1.0f;
             p->beginChangeGesture();
@@ -686,6 +690,8 @@ public:
                 onContextMenu(paramId_, *this);
             return;
         }
+        if (locked_)
+            return;
         auto* choice = dynamic_cast<juce::AudioParameterChoice*>(apvts_.getParameter(paramId_));
         if (choice == nullptr)
             return;
@@ -711,7 +717,7 @@ public:
     }
 
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& w) override {
-        if (w.deltaY == 0.0f)
+        if (locked_ || w.deltaY == 0.0f)
             return;
         auto* choice = dynamic_cast<juce::AudioParameterChoice*>(apvts_.getParameter(paramId_));
         if (choice == nullptr || choice->choices.isEmpty())

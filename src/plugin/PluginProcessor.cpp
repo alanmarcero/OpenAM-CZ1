@@ -524,6 +524,9 @@ bool OpenAMCZ1Processor::isBusesLayoutSupported(const BusesLayout& layouts) cons
 }
 
 void OpenAMCZ1Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
+    juce::ignoreUnused(midiMessages);
+    UiCmd dropped;
+    while (uiQueue_.pop(dropped)) {}
     if (!bypassReleased_) {
         standalone_.allSoundOff();
         analogUnison_.reset();
@@ -541,7 +544,6 @@ void OpenAMCZ1Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, 
         bypassReleased_ = true;
     }
     buffer.clear();
-    midiMessages.clear();
 }
 
 double OpenAMCZ1Processor::computeTunedNoteHzRt(int midiNote, const suite::RtSettings& rtSet) const noexcept {

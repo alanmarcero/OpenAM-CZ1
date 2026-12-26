@@ -17,11 +17,12 @@ public:
     Cz1PerformanceWheel(cz1_plugin::OpenAMCZ1Processor& proc, Kind kind);
 
     void updateValueNorm(float norm01);
+    void releaseDrag();
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
     void mouseUp(const juce::MouseEvent&) override;
-    void mouseDoubleClick(const juce::MouseEvent&) override;
+    void mouseDoubleClick(const juce::MouseEvent& e) override;
 
 private:
     void setFromMouseY(float y);
@@ -43,6 +44,7 @@ public:
     ~Cz1Keyboard61() override;
 
     void updateHeldMask(uint64_t lo, uint64_t hi);
+    void releaseMouseNote();
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
@@ -65,6 +67,7 @@ public:
     explicit Cz1BottomDeck(cz1_plugin::OpenAMCZ1Processor& proc);
 
     void syncFromProcessor(const cz1_plugin::UiSnapshot& snap);
+    void releaseActiveInputs();
     void paint(juce::Graphics& g) override;
     void resized() override;
 

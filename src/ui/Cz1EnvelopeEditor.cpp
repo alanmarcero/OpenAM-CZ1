@@ -111,6 +111,8 @@ void Cz1StageCell::mouseDown(const juce::MouseEvent& e) {
             onContextMenu(paramId_, *this);
         return;
     }
+    if (locked_)
+        return;
     if (auto* p = apvts_.getParameter(paramId_)) {
         dragging_ = true;
         lastY_ = e.position.y;
@@ -138,7 +140,7 @@ void Cz1StageCell::mouseUp(const juce::MouseEvent&) {
         onUndo(paramId_);
 }
 void Cz1StageCell::mouseDoubleClick(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+    if (e.mods.isPopupMenu() || e.mods.isAltDown() || locked_)
         return;
     if (auto* p = apvts_.getParameter(paramId_)) {
         p->beginChangeGesture();
@@ -148,7 +150,7 @@ void Cz1StageCell::mouseDoubleClick(const juce::MouseEvent& e) {
     }
 }
 void Cz1StageCell::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) {
-    if (!scrollEnabled_ || w.deltaY == 0.0f)
+    if (!scrollEnabled_ || locked_ || w.deltaY == 0.0f)
         return;
     if (auto* p = apvts_.getParameter(paramId_)) {
         const int delta = (w.deltaY > 0.0f) ? (e.mods.isShiftDown() ? 1 : 3) : (e.mods.isShiftDown() ? -1 : -3);

@@ -36,7 +36,8 @@ void auditComponentTree(juce::Component& parent, int& overlapCount, int& missing
     std::vector<juce::Component*> visChildren;
     for (int i = 0; i < parent.getNumChildComponents(); ++i) {
         auto* ch = parent.getChildComponent(i);
-        if (ch != nullptr && ch->isVisible() && ch->getWidth() > 0 && ch->getHeight() > 0)
+        if (ch != nullptr && ch->isVisible() && ch->getWidth() > 0 && ch->getHeight() > 0
+            && dynamic_cast<juce::ResizableCornerComponent*>(ch) == nullptr)
             visChildren.push_back(ch);
     }
 
@@ -220,18 +221,66 @@ int main() {
             proc->midiCc().unlockAll();
         }
 
-        // UI Editor Bounds & 100% Tooltip Hygiene Audit
+        // UI Editor Resizability (S2), Multi-Scale Bounds & 100% Tooltip Hygiene Audit + MidiCcMapping Value Entry
         {
             proc->selectBankPatch("cz1_alan_m_a", 0);
             auto editor = std::make_unique<cz1_plugin::OpenAMCZ1Editor>(*proc);
+            CHECK(editor->isResizable());
             CHECK(editor->getWidth() == cz1_plugin::OpenAMCZ1Editor::kBaseWidth);
             CHECK(editor->getHeight() == cz1_plugin::OpenAMCZ1Editor::kExpandedHeight);
 
-            int overlaps = 0;
-            int missingTips = 0;
-            auditComponentTree(*editor, overlaps, missingTips);
-            CHECK(overlaps == 0);
-            CHECK(missingTips == 0);
+            for (float scale : { 0.75f, 1.0f, 1.25f, 1.5f, 2.0f }) {
+                editor->setZoomScale(scale);
+                CHECK(editor->getWidth() == juce::roundToInt(float(cz1_plugin::OpenAMCZ1Editor::kBaseWidth) * scale));
+                int overlaps = 0;
+                int missingTips = 0;
+                auditComponentTree(*editor, overlaps, missingTips);
+                CHECK(overlaps == 0);
+                CHECK(missingTips == 0);
+            }
+
+            for (int envTab = 0; envTab < 6; ++envTab) {
+                editor->selectEnvelopeTab(envTab);
+                int overlaps = 0;
+                int missingTips = 0;
+                auditComponentTree(*editor, overlaps, missingTips);
+                CHECK(overlaps == 0);
+                CHECK(missingTips == 0);
+            }
+
+            editor->setKeybedVisible(false);
+            CHECK(editor->getHeight() == juce::roundToInt(float(cz1_plugin::OpenAMCZ1Editor::kCollapsedHeight) * 2.0f));
+            {
+                int overlaps = 0;
+                int missingTips = 0;
+                auditComponentTree(*editor, overlaps, missingTips);
+                CHECK(overlaps == 0);
+                CHECK(missingTips == 0);
+            }
+            editor->setKeybedVisible(true);
+            editor->setZoomScale(1.0f);
+
+            // MidiCcMapping direct value entry & SUITE-039 right-click/Alt-click + drag guard
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kChorusDepth, "50%"));
+            CHECK(proc->apvts().getParameter(cz1::ParamIds::kChorusDepth)->getCurrentValueAsText() == "50%");
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kOctave, "0 Oct"));
+            CHECK(proc->apvts().getParameter(cz1::ParamIds::kOctave)->getCurrentValueAsText() == "0 Oct");
+
+            juce::AudioParameterFloat dbProbe(
+                juce::ParameterID{"probe_db", 1}, "Probe Gain",
+                juce::NormalisableRange<float>(-36.0f, 6.0f, 0.1f), 0.0f,
+                juce::AudioParameterFloatAttributes()
+                    .withStringFromValueFunction([](float v, int) {
+                        const float c = (std::abs(v) < 0.05f) ? 0.0f : v;
+                        return (c > 0.0f ? "+" : "") + juce::String(c, 1) + " dB";
+                    })
+                    .withValueFromStringFunction([](const juce::String& s) {
+                        return s.retainCharacters("0123456789.-+").getFloatValue();
+                    }));
+            const float nZero = MidiCcMapping::parseParameterTextToNormalized(dbProbe, "0");
+            CHECK(std::abs(dbProbe.convertFrom0to1(nZero) - 0.0f) < 0.11f);
+            const float nMinus6 = MidiCcMapping::parseParameterTextToNormalized(dbProbe, "-6 dB");
+            CHECK(std::abs(dbProbe.convertFrom0to1(nMinus6) - (-6.0f)) < 0.11f);
         }
 
         // Parameter formatting/parsing round-trip, Scale Lock mid-hold change, Mono bus & processBlockBypassed

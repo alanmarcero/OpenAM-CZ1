@@ -27,6 +27,9 @@ public:
     ~OpenAMCZ1Editor() override;
 
     void selectEnvelopeTab(int envIdx);
+    void setZoomScale(float scale);
+    void setKeybedVisible(bool visible);
+    int currentLogicalHeight() const noexcept;
     void syncUiNow();
 
     void paint(juce::Graphics& g) override;
@@ -41,6 +44,7 @@ public:
 
 private:
     void timerCallback() override;
+    void layoutRootCanvas();
     void updateWindowDimensions();
     void applyThemeAndPrefs();
 
@@ -72,10 +76,12 @@ private:
     std::unique_ptr<suite::ExtendedSettingsDialog> settingsDrawer_;
     std::unique_ptr<juce::TooltipWindow> tooltipWindow_;
     std::unique_ptr<juce::FileChooser> fileChooser_;
+    juce::ComponentBoundsConstrainer constrainer_;
 
     juce::String hoveredParamId_;
     juce::String hoveredDesc_;
     int auditionHeldNote_ = -1;
+    bool inResizeGuard_ = false;
     bool dragOver_ = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenAMCZ1Editor)
