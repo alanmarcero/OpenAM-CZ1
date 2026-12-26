@@ -11,6 +11,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <array>
 #include <memory>
 
 namespace cz1_plugin {
@@ -31,10 +32,17 @@ public:
     void setKeybedVisible(bool visible);
     int currentLogicalHeight() const noexcept;
     void syncUiNow();
+    void openPatchBrowser();
+    void closePatchBrowser();
+    void openSettingsDialog();
+    void closeSettingsDialog();
+    void setSettingsTabIndex(int idx);
+    cz1_ui::Cz1BottomDeck& bottomDeck() noexcept { return bottomDeck_; }
 
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
+    void focusLost(FocusChangeType cause) override;
     bool keyPressed(const juce::KeyPress& key) override;
 
     bool isInterestedInFileDrag(const juce::StringArray& files) override;
@@ -47,11 +55,8 @@ private:
     void layoutRootCanvas();
     void updateWindowDimensions();
     void applyThemeAndPrefs();
-
-    void openPatchBrowser();
-    void closePatchBrowser();
-    void openSettingsDialog();
-    void closeSettingsDialog();
+    void syncQwertyKeys();
+    void releaseAllQwertyNotes();
 
     void browseForRomOrCart();
     void browseImportSysex();
@@ -80,6 +85,7 @@ private:
 
     juce::String hoveredParamId_;
     juce::String hoveredDesc_;
+    std::array<bool, 25> qwertyDown_{};
     int auditionHeldNote_ = -1;
     bool inResizeGuard_ = false;
     bool dragOver_ = false;

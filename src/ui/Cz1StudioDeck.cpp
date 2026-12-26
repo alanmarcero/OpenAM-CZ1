@@ -90,6 +90,11 @@ Cz1StudioDeck::Cz1StudioDeck(cz1_plugin::OpenAMCZ1Processor& proc, Callbacks cb)
 }
 
 void Cz1StudioDeck::setScrollWheelEnabled(bool en) {
+    for (auto* c : { l1Wave1_.get(), l1Wave2_.get(), l2Wave1_.get(), l2Wave2_.get(),
+                     lineSelect_.get(), octave_.get(), detSign_.get(), vibWave_.get() }) {
+        if (c != nullptr)
+            c->setScrollWheelEnabled(en);
+    }
     for (auto& k : l1Knobs_)     k->setScrollWheelEnabled(en);
     for (auto& k : l2Knobs_)     k->setScrollWheelEnabled(en);
     for (auto& k : globalKnobs_) k->setScrollWheelEnabled(en);

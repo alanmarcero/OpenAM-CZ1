@@ -96,6 +96,7 @@ private:
     };
 
     const cz1::Cz1Env8& envForIndex(int idx) const noexcept;
+    juce::Rectangle<float> plotBounds() const noexcept;
     std::array<NodeGeom, 8> computeNodes(juce::Rectangle<float> plot, const cz1::Cz1Env8& env) const noexcept;
     int hitTestNode(juce::Point<float> pos, const std::array<NodeGeom, 8>& nodes) const noexcept;
     void toggleSustainOnStage(int stage);

@@ -39,10 +39,13 @@ int main(int argc, char** argv) {
     juce::ScopedJuceInitialiser_GUI guiInit;
 
     juce::String outArg = "docs/screenshots";
+    juce::String bashArg;
     for (int i = 1; i < argc; ++i) {
         const juce::String a(argv[i]);
         if (a == "--out" && i + 1 < argc)
             outArg = argv[++i];
+        else if (a == "--bash-dir" && i + 1 < argc)
+            bashArg = argv[++i];
     }
 
     const juce::File tmpDir = juce::File::getSpecialLocation(juce::File::tempDirectory)
@@ -100,6 +103,60 @@ int main(int argc, char** argv) {
                 tmpDir.deleteRecursively();
                 return 1;
             }
+        }
+
+        if (bashArg.isNotEmpty()) {
+            const juce::File bashDir(bashArg);
+            bashDir.createDirectory();
+
+            proc->selectBankPatch("cz1_alan_m_a", 0);
+            const auto patchA1 = proc->readCurrentPatchFromApvts();
+            const uint64_t heldLo = (1ULL << 48) | (1ULL << 52) | (1ULL << 55) | (1ULL << 59) | (1ULL << 62);
+            proc->setShowcaseState(patchA1, heldLo, 0ULL, 8192, 34, 24);
+
+            static constexpr const char* kEnvNames[6] = {
+                "cz1_env_dco1_100.png", "cz1_env_dcw1_100.png", "cz1_env_dca1_100.png",
+                "cz1_env_dco2_100.png", "cz1_env_dcw2_100.png", "cz1_env_dca2_100.png"
+            };
+            for (int eIdx = 0; eIdx < 6; ++eIdx) {
+                editor->selectEnvelopeTab(eIdx);
+                editor->syncUiNow();
+                savePng(renderComponent(*editor, 1.5f), bashDir.getChildFile(kEnvNames[eIdx]));
+            }
+
+            // Collapsed keyboard
+            editor->selectEnvelopeTab(1);
+            editor->setKeybedVisible(false);
+            editor->syncUiNow();
+            savePng(renderComponent(*editor, 1.5f), bashDir.getChildFile("cz1_nokeys_100.png"));
+            editor->setKeybedVisible(true);
+
+            // Patch Browser overlay
+            editor->openPatchBrowser();
+            editor->syncUiNow();
+            savePng(renderComponent(*editor, 1.5f), bashDir.getChildFile("cz1_patch_browser_100.png"));
+            editor->closePatchBrowser();
+
+            // Extended Settings across tabs
+            static constexpr const char* kSetNames[6] = {
+                "cz1_settings_audio_100.png", "cz1_settings_midi_100.png",
+                "cz1_settings_tuning_100.png", "cz1_settings_interface_100.png",
+                "cz1_settings_postfx_100.png", "cz1_settings_guide_100.png"
+            };
+            editor->openSettingsDialog();
+            for (int t = 0; t < 6; ++t) {
+                editor->setSettingsTabIndex(t);
+                editor->syncUiNow();
+                savePng(renderComponent(*editor, 1.5f), bashDir.getChildFile(kSetNames[t]));
+            }
+            editor->closeSettingsDialog();
+
+            // 0.75x window scale
+            editor->setZoomScale(0.75f);
+            editor->syncUiNow();
+            savePng(renderComponent(*editor, 1.0f), bashDir.getChildFile("cz1_scaled_075.png"));
+            editor->setZoomScale(1.0f);
+            std::cout << "[OK] Rendered bash views to " << bashDir.getFullPathName() << "\n";
         }
 
         std::cout << "[OK] Rendered preview.png and envelopes_pd.png to " << outDir.getFullPathName() << "\n";

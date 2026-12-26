@@ -260,6 +260,60 @@ int main() {
             editor->setKeybedVisible(true);
             editor->setZoomScale(1.0f);
 
+            // DM12-NEW-2: Keybed off-bounds drag immediately sends Note-Off & secondary right-button mouseUp keeps left note alive
+            {
+                auto& kb = editor->bottomDeck().keyboardComponent();
+                auto src = juce::Desktop::getInstance().getMainMouseSource();
+                juce::AudioBuffer<float> kbBuf(2, 64);
+                juce::MidiBuffer emptyMidi;
+                proc->triggerPanic();
+                proc->processBlock(kbBuf, emptyMidi);
+                CHECK(proc->readUiSnapshot().heldNotesLo == 0u && proc->readUiSnapshot().heldNotesHi == 0u);
+
+                // Left-press inside keyboard
+                const juce::Point<float> keyPt(kb.getWidth() * 0.35f, kb.getHeight() * 0.80f);
+                const juce::MouseEvent downEv(src, keyPt, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier),
+                                              0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &kb, &kb, juce::Time::getCurrentTime(),
+                                              keyPt, juce::Time::getCurrentTime(), 1, false);
+                kb.mouseDown(downEv);
+                proc->processBlock(kbBuf, emptyMidi);
+                CHECK(proc->readUiSnapshot().heldNotesLo != 0u || proc->readUiSnapshot().heldNotesHi != 0u);
+
+                // Secondary right-button mouseUp while left button stays down must NOT release note
+                const juce::MouseEvent rightUpEv(src, keyPt,
+                                                 juce::ModifierKeys(juce::ModifierKeys::rightButtonModifier),
+                                                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &kb, &kb, juce::Time::getCurrentTime(),
+                                                 keyPt, juce::Time::getCurrentTime(), 1, false);
+                kb.mouseUp(rightUpEv);
+                proc->processBlock(kbBuf, emptyMidi);
+                CHECK(proc->readUiSnapshot().heldNotesLo != 0u || proc->readUiSnapshot().heldNotesHi != 0u);
+
+                // Dragging off bounds (-20, -20) immediately releases note without waiting for mouseUp
+                const juce::Point<float> offPt(-20.0f, -20.0f);
+                const juce::MouseEvent offDragEv(src, offPt, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier),
+                                                 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &kb, &kb, juce::Time::getCurrentTime(),
+                                                 keyPt, juce::Time::getCurrentTime(), 1, true);
+                kb.mouseDrag(offDragEv);
+                proc->processBlock(kbBuf, emptyMidi);
+                CHECK(proc->readUiSnapshot().heldNotesLo == 0u && proc->readUiSnapshot().heldNotesHi == 0u);
+
+                const juce::MouseEvent leftUpEv(src, offPt, juce::ModifierKeys(),
+                                                0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &kb, &kb, juce::Time::getCurrentTime(),
+                                                keyPt, juce::Time::getCurrentTime(), 1, false);
+                kb.mouseUp(leftUpEv);
+            }
+
+            // Cmd+Z shortcut blocked while PatchBrowserComponent or ExtendedSettingsDialog overlay is open
+            {
+                editor->openPatchBrowser();
+                CHECK(!editor->keyPressed(juce::KeyPress('z', juce::ModifierKeys::commandModifier, 0)));
+                editor->closePatchBrowser();
+
+                editor->openSettingsDialog();
+                CHECK(!editor->keyPressed(juce::KeyPress('z', juce::ModifierKeys::commandModifier, 0)));
+                editor->closeSettingsDialog();
+            }
+
             // MidiCcMapping direct value entry & SUITE-039 right-click/Alt-click + drag guard
             CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kChorusDepth, "50%"));
             CHECK(proc->apvts().getParameter(cz1::ParamIds::kChorusDepth)->getCurrentValueAsText() == "50%");

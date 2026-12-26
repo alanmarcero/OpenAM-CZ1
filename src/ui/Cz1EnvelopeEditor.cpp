@@ -111,7 +111,7 @@ void Cz1StageCell::mouseDown(const juce::MouseEvent& e) {
             onContextMenu(paramId_, *this);
         return;
     }
-    if (locked_)
+    if (!e.mods.isLeftButtonDown() || locked_)
         return;
     if (auto* p = apvts_.getParameter(paramId_)) {
         dragging_ = true;
@@ -121,7 +121,7 @@ void Cz1StageCell::mouseDown(const juce::MouseEvent& e) {
     }
 }
 void Cz1StageCell::mouseDrag(const juce::MouseEvent& e) {
-    if (!dragging_)
+    if (!dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
         return;
     auto* p = apvts_.getParameter(paramId_);
     if (p == nullptr)
@@ -133,7 +133,9 @@ void Cz1StageCell::mouseDrag(const juce::MouseEvent& e) {
     p->setValueNotifyingHost(accumNorm_);
     if (onHover) onHover(paramId_, desc_);
 }
-void Cz1StageCell::mouseUp(const juce::MouseEvent&) {
+void Cz1StageCell::mouseUp(const juce::MouseEvent& e) {
+    if (!dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+        return;
     const bool was = dragging_;
     endGesture();
     if (was && onUndo)
@@ -202,6 +204,10 @@ const cz1::Cz1Env8& Cz1EnvelopeCanvas::envForIndex(int idx) const noexcept {
     }
 }
 
+juce::Rectangle<float> Cz1EnvelopeCanvas::plotBounds() const noexcept {
+    return getLocalBounds().toFloat().reduced(18.0f, 18.0f).withTrimmedTop(6.0f);
+}
+
 std::array<Cz1EnvelopeCanvas::NodeGeom, 8> Cz1EnvelopeCanvas::computeNodes(
     juce::Rectangle<float> plot, const cz1::Cz1Env8& env) const noexcept {
     std::array<NodeGeom, 8> out{};
@@ -225,8 +231,8 @@ std::array<Cz1EnvelopeCanvas::NodeGeom, 8> Cz1EnvelopeCanvas::computeNodes(
         ng.prevX = curX;
         ng.spanW = span;
         ng.pt    = { nx, ny };
-        ng.susBadge = { nx - 14.0f, plot.getY() - 14.0f, 13.0f, 11.5f };
-        ng.endBadge = { nx + 1.0f,  plot.getY() - 14.0f, 13.0f, 11.5f };
+        ng.susBadge = { nx - 14.0f, plot.getY() - 17.5f, 13.0f, 11.5f };
+        ng.endBadge = { (s < 7 ? nx + 1.0f : nx - 2.5f), plot.getY() - 17.5f, 13.0f, 11.5f };
         curX = nx;
     }
     return out;
@@ -267,7 +273,7 @@ void Cz1EnvelopeCanvas::paint(juce::Graphics& g) {
     g.setColour(juce::Colour(0xff233123));
     g.drawRoundedRectangle(b.reduced(0.5f), 3.5f, 1.0f);
 
-    const auto plot = b.reduced(14.0f, 18.0f).withTrimmedTop(2.0f);
+    const auto plot = plotBounds();
 
     // Precision horizontal & vertical phosphor grid lines
     g.setColour(juce::Colour(0x188de85a));
@@ -439,7 +445,7 @@ void Cz1EnvelopeCanvas::setEndOnStage(int stage) {
 }
 
 void Cz1EnvelopeCanvas::mouseMove(const juce::MouseEvent& e) {
-    const auto plot = getLocalBounds().toFloat().reduced(14.0f, 18.0f).withTrimmedTop(2.0f);
+    const auto plot = plotBounds();
     const auto nodes = computeNodes(plot, envForIndex(envIdx_));
     const int hit = hitTestNode(e.position, nodes);
     if (hit != hoveredNode_) {
@@ -459,12 +465,12 @@ void Cz1EnvelopeCanvas::mouseExit(const juce::MouseEvent&) {
 }
 
 void Cz1EnvelopeCanvas::mouseDown(const juce::MouseEvent& e) {
-    const auto plot = getLocalBounds().toFloat().reduced(14.0f, 18.0f).withTrimmedTop(2.0f);
+    const auto plot = plotBounds();
     const auto& env = envForIndex(envIdx_);
     const auto nodes = computeNodes(plot, env);
 
     // Check clickable S / E badges along top rail first (left-click only)
-    if (!e.mods.isPopupMenu() && !e.mods.isAltDown()) {
+    if (!e.mods.isPopupMenu() && !e.mods.isAltDown() && e.mods.isLeftButtonDown()) {
         for (int s = 0; s < 8; ++s) {
             if (s < 7 && nodes[static_cast<size_t>(s)].susBadge.expanded(1.5f).contains(e.position)) {
                 toggleSustainOnStage(s);
@@ -490,6 +496,9 @@ void Cz1EnvelopeCanvas::mouseDown(const juce::MouseEvent& e) {
         }
         return;
     }
+
+    if (!e.mods.isLeftButtonDown())
+        return;
 
     if (e.mods.isShiftDown()) {
         toggleSustainOnStage(hit);
@@ -519,9 +528,9 @@ void Cz1EnvelopeCanvas::mouseDown(const juce::MouseEvent& e) {
 }
 
 void Cz1EnvelopeCanvas::mouseDrag(const juce::MouseEvent& e) {
-    if (draggingNode_ < 0 || !gestureOpen_)
+    if (draggingNode_ < 0 || !gestureOpen_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
         return;
-    const auto plot = getLocalBounds().toFloat().reduced(14.0f, 18.0f).withTrimmedTop(2.0f);
+    const auto plot = plotBounds();
 
     // Y -> Level directly mapped to plot vertical bounds
     const float yNorm = std::clamp((plot.getBottom() - e.position.y) / std::max(20.0f, plot.getHeight()), 0.0f, 1.0f);
@@ -542,7 +551,9 @@ void Cz1EnvelopeCanvas::mouseDrag(const juce::MouseEvent& e) {
         onHover(lId, getTooltip());
 }
 
-void Cz1EnvelopeCanvas::mouseUp(const juce::MouseEvent&) {
+void Cz1EnvelopeCanvas::mouseUp(const juce::MouseEvent& e) {
+    if (!gestureOpen_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+        return;
     const int node = draggingNode_;
     const bool was = gestureOpen_;
     endNodeGesture();
@@ -553,7 +564,7 @@ void Cz1EnvelopeCanvas::mouseUp(const juce::MouseEvent&) {
 void Cz1EnvelopeCanvas::mouseDoubleClick(const juce::MouseEvent& e) {
     if (e.mods.isPopupMenu() || e.mods.isAltDown())
         return;
-    const auto plot = getLocalBounds().toFloat().reduced(14.0f, 18.0f).withTrimmedTop(2.0f);
+    const auto plot = plotBounds();
     const int hit = hitTestNode(e.position, computeNodes(plot, envForIndex(envIdx_)));
     if (hit < 0)
         return;
@@ -646,6 +657,8 @@ void Cz1EnvelopeEditor::selectEnvelopeTab(int envIdx) {
 }
 
 void Cz1EnvelopeEditor::setScrollWheelEnabled(bool en) {
+    susChoice_.setScrollWheelEnabled(en);
+    endChoice_.setScrollWheelEnabled(en);
     for (int s = 0; s < 8; ++s) {
         rateCells_[static_cast<size_t>(s)]->setScrollWheelEnabled(en);
         levelCells_[static_cast<size_t>(s)]->setScrollWheelEnabled(en);

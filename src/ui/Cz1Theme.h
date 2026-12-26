@@ -414,7 +414,7 @@ public:
                 onContextMenu(paramId_, *this);
             return;
         }
-        if (locked_)
+        if (!e.mods.isLeftButtonDown() || locked_)
             return;
         auto* p = apvts_.getParameter(paramId_);
         if (p == nullptr)
@@ -425,7 +425,7 @@ public:
         p->beginChangeGesture();
     }
     void mouseDrag(const juce::MouseEvent& e) override {
-        if (!dragging_)
+        if (!dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
             return;
         auto* p = apvts_.getParameter(paramId_);
         if (p == nullptr)
@@ -437,7 +437,9 @@ public:
         p->setValueNotifyingHost(accumNorm_);
         if (onHover) onHover(paramId_, desc_);
     }
-    void mouseUp(const juce::MouseEvent&) override {
+    void mouseUp(const juce::MouseEvent& e) override {
+        if (!dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+            return;
         const bool was = dragging_;
         endDragGesture();
         if (was && onUndo)
@@ -560,7 +562,7 @@ public:
                 onContextMenu(paramId_, *this);
             return;
         }
-        if (locked_)
+        if (!e.mods.isLeftButtonDown() || locked_)
             return;
         if (auto* p = apvts_.getParameter(paramId_)) {
             const float next = (p->getValue() >= 0.5f) ? 0.0f : 1.0f;
@@ -617,6 +619,7 @@ public:
             repaint();
         }
     }
+    void setScrollWheelEnabled(bool en) noexcept { scrollEnabled_ = en; }
 
     void syncFromApvts(const MidiCcMapping& cc) {
         auto* choice = dynamic_cast<juce::AudioParameterChoice*>(apvts_.getParameter(paramId_));
@@ -690,7 +693,7 @@ public:
                 onContextMenu(paramId_, *this);
             return;
         }
-        if (locked_)
+        if (!e.mods.isLeftButtonDown() || locked_)
             return;
         auto* choice = dynamic_cast<juce::AudioParameterChoice*>(apvts_.getParameter(paramId_));
         if (choice == nullptr)
@@ -717,7 +720,7 @@ public:
     }
 
     void mouseWheelMove(const juce::MouseEvent&, const juce::MouseWheelDetails& w) override {
-        if (locked_ || w.deltaY == 0.0f)
+        if (!scrollEnabled_ || locked_ || w.deltaY == 0.0f)
             return;
         auto* choice = dynamic_cast<juce::AudioParameterChoice*>(apvts_.getParameter(paramId_));
         if (choice == nullptr || choice->choices.isEmpty())
@@ -744,6 +747,7 @@ private:
     juce::String text_{"-"};
     bool locked_ = false;
     bool hovered_ = false;
+    bool scrollEnabled_ = true;
 };
 
 } // namespace cz1_ui

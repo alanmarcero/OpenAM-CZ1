@@ -896,7 +896,7 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         postFx_.process(outL, outR, chunkLen, rtSet.postFx, bpm);
         limiter_.process(outL, outR, chunkLen);
 
-        if (wrapperType == wrapperType_Standalone) {
+        {
             auto& bridge = suite::StandaloneAudioBridge::instance();
             bridge.mixMetronomeIfEnabled(outL, outR, chunkLen, sampleRate_);
             const float* recChs[2] = { outL, outR };

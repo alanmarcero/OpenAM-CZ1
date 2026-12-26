@@ -52,15 +52,16 @@ void Cz1PerformanceWheel::setFromMouseY(float y) {
 }
 
 void Cz1PerformanceWheel::mouseDown(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+    if (e.mods.isPopupMenu() || e.mods.isAltDown() || !e.mods.isLeftButtonDown())
         return;
     dragging_ = true;
     setFromMouseY(e.position.y);
 }
 
 void Cz1PerformanceWheel::mouseDrag(const juce::MouseEvent& e) {
-    if (dragging_)
-        setFromMouseY(e.position.y);
+    if (!dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+        return;
+    setFromMouseY(e.position.y);
 }
 
 void Cz1PerformanceWheel::releaseDrag() {
@@ -78,7 +79,9 @@ void Cz1PerformanceWheel::releaseDrag() {
     }
 }
 
-void Cz1PerformanceWheel::mouseUp(const juce::MouseEvent&) {
+void Cz1PerformanceWheel::mouseUp(const juce::MouseEvent& e) {
+    if (!dragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+        return;
     releaseDrag();
 }
 
@@ -217,8 +220,9 @@ int Cz1Keyboard61::noteAtPoint(juce::Point<float> pt, int& outVelocity) const no
 }
 
 void Cz1Keyboard61::mouseDown(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+    if (e.mods.isPopupMenu() || e.mods.isAltDown() || !e.mods.isLeftButtonDown())
         return;
+    leftDragging_ = true;
     int vel = 100;
     const int n = noteAtPoint(e.position, vel);
     if (n >= 0) {
@@ -229,7 +233,7 @@ void Cz1Keyboard61::mouseDown(const juce::MouseEvent& e) {
 }
 
 void Cz1Keyboard61::mouseDrag(const juce::MouseEvent& e) {
-    if (e.mods.isPopupMenu() || e.mods.isAltDown())
+    if (!leftDragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
         return;
     int vel = 100;
     const int n = noteAtPoint(e.position, vel);
@@ -244,6 +248,7 @@ void Cz1Keyboard61::mouseDrag(const juce::MouseEvent& e) {
 }
 
 void Cz1Keyboard61::releaseMouseNote() {
+    leftDragging_ = false;
     if (mouseHeldNote_ >= 0) {
         proc_.sendUiNoteOff(mouseHeldNote_);
         mouseHeldNote_ = -1;
@@ -251,7 +256,9 @@ void Cz1Keyboard61::releaseMouseNote() {
     }
 }
 
-void Cz1Keyboard61::mouseUp(const juce::MouseEvent&) {
+void Cz1Keyboard61::mouseUp(const juce::MouseEvent& e) {
+    if (!leftDragging_ || (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown()))
+        return;
     releaseMouseNote();
 }
 

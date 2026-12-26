@@ -369,7 +369,7 @@ void Cz1FasciaPanel::paint(juce::Graphics& g) {
     g.fillRect(0.0f, b.getBottom() - 2.0f, b.getWidth(), 2.0f);
 
     // Left Emblem Plate: OPENAM CZ-1 (ZERO third-party manufacturer brand names!)
-    const juce::Rectangle<float> emblem(12.0f, 8.0f, 336.0f, 94.0f);
+    const juce::Rectangle<float> emblem(12.0f, 8.0f, 336.0f, 86.0f);
     g.setColour(juce::Colour(0xff161312));
     g.fillRoundedRectangle(emblem, 4.0f);
     g.setColour(Palette::kCardBorder);
@@ -377,23 +377,23 @@ void Cz1FasciaPanel::paint(juce::Graphics& g) {
 
     // Signature 1986 CZ-1 turquoise + coral dual pinstripe
     g.setColour(Palette::kTurquoise);
-    g.fillRect(emblem.getX() + 12.0f, emblem.getY() + 54.0f, emblem.getWidth() - 24.0f, 2.2f);
+    g.fillRect(emblem.getX() + 12.0f, emblem.getY() + 49.0f, emblem.getWidth() - 24.0f, 2.2f);
     g.setColour(Palette::kCoral);
-    g.fillRect(emblem.getX() + 12.0f, emblem.getY() + 58.0f, (emblem.getWidth() - 24.0f) * 0.55f, 2.0f);
+    g.fillRect(emblem.getX() + 12.0f, emblem.getY() + 53.0f, (emblem.getWidth() - 24.0f) * 0.55f, 2.0f);
 
     g.setColour(Palette::kInkMuted);
     g.setFont(Cz1Fonts::instance().displayBold(11.5f));
-    g.drawText("OPENAM", juce::Rectangle<float>(emblem.getX() + 14.0f, emblem.getY() + 10.0f, 92.0f, 18.0f),
+    g.drawText("OPENAM", juce::Rectangle<float>(emblem.getX() + 14.0f, emblem.getY() + 7.0f, 92.0f, 16.0f),
                juce::Justification::centredLeft, false);
 
     g.setColour(Palette::kInkBright);
-    g.setFont(Cz1Fonts::instance().displayBold(34.0f));
-    g.drawText("CZ-1", juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 20.0f, 140.0f, 32.0f),
+    g.setFont(Cz1Fonts::instance().displayBold(33.0f));
+    g.drawText("CZ-1", juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 17.0f, 140.0f, 30.0f),
                juce::Justification::centredLeft, false);
 
     // PD Geometric Phase-Angle Badge on right side of emblem
     {
-        const juce::Rectangle<float> badge(emblem.getRight() - 122.0f, emblem.getY() + 12.0f, 108.0f, 36.0f);
+        const juce::Rectangle<float> badge(emblem.getRight() - 122.0f, emblem.getY() + 9.0f, 108.0f, 35.0f);
         g.setColour(juce::Colour(0xff101610));
         g.fillRoundedRectangle(badge, 3.0f);
         g.setColour(Palette::kTurquoise.withAlpha(0.55f));
@@ -404,12 +404,12 @@ void Cz1FasciaPanel::paint(juce::Graphics& g) {
     g.setColour(Palette::kInkLabel);
     g.setFont(Cz1Fonts::instance().labelSemi(10.0f));
     g.drawText("16-OSCILLATOR PHASE DISTORTION SYNTHESIZER",
-               juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 65.0f, emblem.getWidth() - 24.0f, 14.0f),
+               juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 58.5f, emblem.getWidth() - 24.0f, 13.5f),
                juce::Justification::centredLeft, false);
     g.setColour(Palette::kTurquoise.brighter(0.2f));
     g.setFont(Cz1Fonts::instance().condensedBold(8.8f));
     g.drawText("VELOCITY & AFTERTOUCH  |  8-STAGE ENVELOPES  |  DUAL uPD933 PD",
-               juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 78.5f, emblem.getWidth() - 24.0f, 12.0f),
+               juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 72.0f, emblem.getWidth() - 24.0f, 11.5f),
                juce::Justification::centredLeft, false);
 
     // Right Memory Matrix section headers
@@ -421,7 +421,7 @@ void Cz1FasciaPanel::paint(juce::Graphics& g) {
 
 void Cz1FasciaPanel::resized() {
     // Left: Analog Unison Strip below Emblem
-    unisonStrip_.setBounds(12, 108, 336, 62);
+    unisonStrip_.setBounds(12, 98, 336, 70);
 
     // Center: Mode Pill + 16x2 Backlit LCD + Utility Chiclets
     const int cx = 358;

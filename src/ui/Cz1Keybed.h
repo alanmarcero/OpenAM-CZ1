@@ -21,7 +21,7 @@ public:
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
-    void mouseUp(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent& e) override;
     void mouseDoubleClick(const juce::MouseEvent& e) override;
 
 private:
@@ -48,7 +48,7 @@ public:
     void paint(juce::Graphics& g) override;
     void mouseDown(const juce::MouseEvent& e) override;
     void mouseDrag(const juce::MouseEvent& e) override;
-    void mouseUp(const juce::MouseEvent&) override;
+    void mouseUp(const juce::MouseEvent& e) override;
 
 private:
     static bool isBlackKey(int note) noexcept;
@@ -60,6 +60,7 @@ private:
     uint64_t heldLo_ = 0u;
     uint64_t heldHi_ = 0u;
     int mouseHeldNote_ = -1;
+    bool leftDragging_ = false;
 };
 
 class Cz1BottomDeck final : public juce::Component {
@@ -68,6 +69,8 @@ public:
 
     void syncFromProcessor(const cz1_plugin::UiSnapshot& snap);
     void releaseActiveInputs();
+    juce::Component& keyboardComponent() noexcept { return keyboard_; }
+    juce::Component& pitchWheelComponent() noexcept { return pitchWheel_; }
     void paint(juce::Graphics& g) override;
     void resized() override;
 

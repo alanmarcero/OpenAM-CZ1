@@ -5,6 +5,18 @@ namespace cz1_plugin {
 
 namespace {
 
+struct QwertyNoteEntry {
+    int keyCode;
+    int midiNote;
+};
+
+constexpr std::array<QwertyNoteEntry, 25> kQwertyMap{{
+    {'Z', 48}, {'S', 49}, {'X', 50}, {'D', 51}, {'C', 52}, {'V', 53},
+    {'G', 54}, {'B', 55}, {'H', 56}, {'N', 57}, {'J', 58}, {'M', 59},
+    {'Q', 60}, {'2', 61}, {'W', 62}, {'3', 63}, {'E', 64}, {'R', 65},
+    {'5', 66}, {'T', 67}, {'6', 68}, {'Y', 69}, {'7', 70}, {'U', 71}, {'I', 72}
+}};
+
 suite::SuiteToolbar::Callbacks makeToolbarCallbacks(OpenAMCZ1Editor& ed,
                                                     OpenAMCZ1Processor& proc,
                                                     std::function<void()> onBrowser,
@@ -65,7 +77,7 @@ OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
                    [this]() { openSettingsDialog(); },
                    [this](float scale) { setZoomScale(scale); },
                    [this]() { setKeybedVisible(!proc_.isKeybedVisible()); },
-                   [this]() { bottomDeck_.releaseActiveInputs(); }),
+                   [this]() { releaseAllQwertyNotes(); bottomDeck_.releaseActiveInputs(); }),
                false, // showMidiDrag (CZ-1 has no arp/seq MIDI clip export)
                true,  // showPostFx
                true), // showKeyboardToggle
@@ -127,6 +139,7 @@ OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
 
 OpenAMCZ1Editor::~OpenAMCZ1Editor() {
     stopTimer();
+    releaseAllQwertyNotes();
     if (auditionHeldNote_ >= 0) {
         proc_.sendUiNoteOff(auditionHeldNote_);
         auditionHeldNote_ = -1;
@@ -289,8 +302,55 @@ void OpenAMCZ1Editor::resized() {
     rootCanvas_.setTransform(juce::AffineTransform::scale(s));
 }
 
+void OpenAMCZ1Editor::focusLost(FocusChangeType) {
+    releaseAllQwertyNotes();
+}
+
+void OpenAMCZ1Editor::releaseAllQwertyNotes() {
+    for (size_t i = 0; i < kQwertyMap.size(); ++i) {
+        if (qwertyDown_[i]) {
+            qwertyDown_[i] = false;
+            proc_.sendUiNoteOff(kQwertyMap[i].midiNote);
+        }
+    }
+}
+
+void OpenAMCZ1Editor::syncQwertyKeys() {
+    const bool enabled = (proc_.wrapperType == juce::AudioProcessor::wrapperType_Standalone)
+                      || proc_.extendedSettings().qwertyCaptureEnabled;
+    const auto* focused = juce::Component::getCurrentlyFocusedComponent();
+    const bool textFocused = (dynamic_cast<const juce::TextEditor*>(focused) != nullptr);
+    const bool modalActive = (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0);
+    const bool overlayOpen = (browserDrawer_ && browserDrawer_->isVisible())
+                          || (settingsDrawer_ && settingsDrawer_->isVisible());
+
+    if (!enabled || textFocused || modalActive || overlayOpen || !hasKeyboardFocus(true)) {
+        releaseAllQwertyNotes();
+        return;
+    }
+
+    for (size_t i = 0; i < kQwertyMap.size(); ++i) {
+        const bool down = juce::KeyPress::isKeyCurrentlyDown(kQwertyMap[i].keyCode);
+        if (down && !qwertyDown_[i]) {
+            qwertyDown_[i] = true;
+            proc_.sendUiNoteOn(kQwertyMap[i].midiNote, 100);
+        } else if (!down && qwertyDown_[i]) {
+            qwertyDown_[i] = false;
+            proc_.sendUiNoteOff(kQwertyMap[i].midiNote);
+        }
+    }
+}
+
 bool OpenAMCZ1Editor::keyPressed(const juce::KeyPress& key) {
+    const auto* focused = juce::Component::getCurrentlyFocusedComponent();
+    const bool textFocused = (dynamic_cast<const juce::TextEditor*>(focused) != nullptr);
+    const bool modalActive = (juce::ModalComponentManager::getInstance()->getNumModalComponents() > 0);
+    const bool overlayOpen = (browserDrawer_ && browserDrawer_->isVisible())
+                          || (settingsDrawer_ && settingsDrawer_->isVisible());
+
     if (key == juce::KeyPress::escapeKey) {
+        if (modalActive || textFocused)
+            return false;
         if (browserDrawer_ && browserDrawer_->isVisible()) {
             closePatchBrowser();
             return true;
@@ -299,11 +359,14 @@ bool OpenAMCZ1Editor::keyPressed(const juce::KeyPress& key) {
             closeSettingsDialog();
             return true;
         }
+        releaseAllQwertyNotes();
         proc_.triggerPanic();
         return true;
     }
     const bool cmd = key.getModifiers().isCommandDown();
     if (cmd && (key.getKeyCode() == 'z' || key.getKeyCode() == 'Z')) {
+        if (textFocused || modalActive || overlayOpen)
+            return false;
         if (key.getModifiers().isShiftDown())
             proc_.redoEdit();
         else
@@ -359,10 +422,17 @@ void OpenAMCZ1Editor::syncUiNow() {
 }
 
 void OpenAMCZ1Editor::timerCallback() {
+    syncQwertyKeys();
     syncUiNow();
 }
 
+void OpenAMCZ1Editor::setSettingsTabIndex(int idx) {
+    if (settingsDrawer_)
+        settingsDrawer_->setActiveTabIndex(idx);
+}
+
 void OpenAMCZ1Editor::openPatchBrowser() {
+    releaseAllQwertyNotes();
     closeSettingsDialog();
     if (!browserDrawer_) {
         suite::PatchBrowserComponent::Callbacks cb;
@@ -473,6 +543,7 @@ void OpenAMCZ1Editor::closePatchBrowser() {
 }
 
 void OpenAMCZ1Editor::openSettingsDialog() {
+    releaseAllQwertyNotes();
     closePatchBrowser();
     settingsDrawer_.reset();
 
