@@ -114,6 +114,13 @@ void Cz1StageCell::mouseDown(const juce::MouseEvent& e) {
     if (!e.mods.isLeftButtonDown() || locked_)
         return;
     if (auto* p = apvts_.getParameter(paramId_)) {
+        if (e.mods.isCommandDown() || e.mods.isCtrlDown()) {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(p->getDefaultValue());
+            p->endChangeGesture();
+            if (onUndo) onUndo(paramId_);
+            return;
+        }
         dragging_ = true;
         lastY_ = e.position.y;
         accumNorm_ = p->getValue();

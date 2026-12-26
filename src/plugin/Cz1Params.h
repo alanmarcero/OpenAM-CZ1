@@ -168,7 +168,12 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createCz1ParameterLay
             juce::ParameterID{ParamIds::kChorusDepth, 1}, "Chorus Depth",
             juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), init.chorusDepth * 100.0f,
             juce::AudioParameterFloatAttributes()
-                .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; })
+                .withStringFromValueFunction([](float v, int) {
+                    return (std::abs(v - std::round(v)) < 0.05f
+                                ? juce::String(juce::roundToInt(v))
+                                : juce::String(v, 1))
+                         + "%";
+                })
                 .withValueFromStringFunction([](const juce::String& txt) {
                     return std::clamp(txt.trim().trimCharactersAtEnd("% ").getFloatValue(), 0.0f, 100.0f);
                 })));

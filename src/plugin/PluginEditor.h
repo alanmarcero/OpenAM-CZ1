@@ -38,6 +38,8 @@ public:
     void closeSettingsDialog();
     void setSettingsTabIndex(int idx);
     cz1_ui::Cz1BottomDeck& bottomDeck() noexcept { return bottomDeck_; }
+    suite::PatchBrowserComponent* patchBrowser() noexcept { return browserDrawer_.get(); }
+    bool isPatchBrowserOpen() const noexcept { return browserDrawer_ != nullptr && browserDrawer_->isVisible(); }
 
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;

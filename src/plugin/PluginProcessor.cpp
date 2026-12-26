@@ -806,6 +806,12 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
 
     drainUiCommandsRt(useHwBoard);
 
+    const auto curCcRev = midiCc_.revision();
+    if (curCcRev != rtLastCcRev_) {
+        rtLastCcRev_ = curCcRev;
+        hwToneSyncPending_.store(true, std::memory_order_release);
+    }
+
     // Live knob -> Hardware edit-buffer sync (throttled cleanly to ~20 Hz)
     if (useHwBoard && hwToneSyncPending_.load(std::memory_order_acquire)) {
         if (rtHwSyncCooldownBlocks_ <= 0) {
@@ -839,7 +845,7 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         deferredMidi_.clear();
     }
 
-    auto unisonParams = unisonRefs_.read();
+    auto unisonParams = unisonRefs_.readWithCc(midiCc_);
     double bpm = 120.0;
     if (auto* ph = getPlayHead()) {
         if (const auto pos = ph->getPosition()) {
@@ -1226,7 +1232,7 @@ bool OpenAMCZ1Processor::importSysexOrCartFile(const juce::File& file, juce::Str
                 continue;
             }
             const juce::File saved = dstDir.getChildFile(
-                juce::File::createLegalFileName(ef.getFileNameWithoutExtension()) + ".syx");
+                suite::WavDragButton::sanitizeExportStem(ef.getFileNameWithoutExtension(), "Imported_Bank") + ".syx");
             const auto bankSyx = cz1::encodeBankSysex(checkTones, 0, true);
             if (saved.replaceWithData(bankSyx.data(), bankSyx.size())) {
                 lastSaved = saved;
@@ -1272,7 +1278,7 @@ bool OpenAMCZ1Processor::importSysexOrCartFile(const juce::File& file, juce::Str
     const juce::String baseName = file.getFileNameWithoutExtension();
     const juce::File dstDir = userBanksDir();
     dstDir.createDirectory();
-    const juce::File savedFile = dstDir.getChildFile(juce::File::createLegalFileName(baseName) + ".syx");
+    const juce::File savedFile = dstDir.getChildFile(suite::WavDragButton::sanitizeExportStem(baseName, "Imported_Bank") + ".syx");
     const auto bankSyx = cz1::encodeBankSysex(tones, 0, true);
     savedFile.replaceWithData(bankSyx.data(), bankSyx.size());
 
@@ -1325,13 +1331,13 @@ bool OpenAMCZ1Processor::exportUserBanksZip(const juce::File& zipFile) const {
         if (b.kind != suite::BankKind::User || b.tones.empty())
             continue;
         const auto syx = cz1::encodeBankSysex(b.tones, 0, true);
-        memFiles.emplace_back("UserBanks/" + juce::File::createLegalFileName(b.name) + ".syx",
+        memFiles.emplace_back("UserBanks/" + suite::WavDragButton::sanitizeExportStem(b.name, "User_Bank") + ".syx",
                               juce::MemoryBlock(syx.data(), syx.size()));
     }
     if (memFiles.empty()) {
         const auto raw = cz1::packRawTone(readCurrentPatchFromApvts());
         const auto syx = cz1::encodeSingleSysex(raw, static_cast<uint8_t>(currentPatchIdx_ & 0x3F), 0, true);
-        memFiles.emplace_back("UserBanks/" + juce::File::createLegalFileName(currentPatchName()) + ".syx",
+        memFiles.emplace_back("UserBanks/" + suite::WavDragButton::sanitizeExportStem(currentPatchName(), "CZ1_Tone") + ".syx",
                               juce::MemoryBlock(syx.data(), syx.size()));
     }
     return suite::PatchBankManager::writeZipPack(zipFile, diskFiles, memFiles);
@@ -1468,19 +1474,19 @@ void OpenAMCZ1Processor::saveUserBankToDisk(const StoredBank& bank) const {
         return;
     juce::File dst = bank.backingFile;
     if (dst == juce::File())
-        dst = userBanksDir().getChildFile(juce::File::createLegalFileName(bank.name) + ".syx");
+        dst = userBanksDir().getChildFile(suite::WavDragButton::sanitizeExportStem(bank.name, "User_Bank") + ".syx");
     dst.getParentDirectory().createDirectory();
     const auto syx = cz1::encodeBankSysex(bank.tones, 0, true);
     dst.replaceWithData(syx.data(), syx.size());
 }
 
 void OpenAMCZ1Processor::createUserBank(const juce::String& bankName) {
-    const juce::String clean = bankName.trim().isEmpty() ? "User Bank" : bankName.trim();
+    const juce::String stem = suite::WavDragButton::sanitizeExportStem(bankName, "User Bank");
     const auto root = userBanksDir();
     root.createDirectory();
-    juce::File dst = root.getChildFile(juce::File::createLegalFileName(clean) + ".syx");
+    juce::File dst = root.getChildFile(stem + ".syx");
     if (dst.existsAsFile())
-        dst = root.getNonexistentChildFile(juce::File::createLegalFileName(clean), ".syx", true);
+        dst = root.getNonexistentChildFile(stem, ".syx", true);
 
     StoredBank b;
     b.id = "user_" + dst.getFileNameWithoutExtension().toLowerCase().retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789_-");
@@ -1508,8 +1514,8 @@ void OpenAMCZ1Processor::renameUserBank(const juce::String& bankId, const juce::
         return;
     const bool wasCurrent = (currentBankId_ == bankId);
     const juce::File oldFile = b->backingFile;
-    b->name = newName.trim();
-    b->backingFile = userBanksDir().getChildFile(juce::File::createLegalFileName(b->name) + ".syx");
+    b->name = suite::WavDragButton::sanitizeExportStem(newName, "User Bank");
+    b->backingFile = userBanksDir().getChildFile(b->name + ".syx");
     const juce::String newId = "user_" + b->backingFile.getFileNameWithoutExtension()
         .toLowerCase().retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789_-");
     saveUserBankToDisk(*b);
@@ -1531,9 +1537,10 @@ void OpenAMCZ1Processor::duplicateUserBank(const juce::String& bankId) {
     dup.readOnly = false;
     const auto root = userBanksDir();
     root.createDirectory();
-    dup.backingFile = root.getChildFile(juce::File::createLegalFileName(dup.name) + ".syx");
+    const auto stem = suite::WavDragButton::sanitizeExportStem(dup.name, "User Bank Copy");
+    dup.backingFile = root.getChildFile(stem + ".syx");
     if (dup.backingFile.existsAsFile())
-        dup.backingFile = root.getNonexistentChildFile(juce::File::createLegalFileName(dup.name), ".syx", true);
+        dup.backingFile = root.getNonexistentChildFile(stem, ".syx", true);
     saveUserBankToDisk(dup);
     scanUserBanksFromDisk();
     rebuildPatchManager();
@@ -1953,7 +1960,7 @@ juce::File OpenAMCZ1Processor::renderWavPreviewClip() {
 
     suite::AnalogUnisonEnsemble offlineUnison;
     offlineUnison.prepare(kSr);
-    offlineUnison.process(l, r, kTotalFrames, unisonRefs_.read());
+    offlineUnison.process(l, r, kTotalFrames, unisonRefs_.readWithCc(midiCc_));
 
     // Gentle 40 ms tail fade-out for zero-click loop/clip boundary
     constexpr int kFade = 1920;

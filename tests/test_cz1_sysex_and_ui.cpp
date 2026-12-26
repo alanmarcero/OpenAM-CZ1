@@ -9,6 +9,7 @@
 #include <cmath>
 #include <iostream>
 #include <memory>
+#include <thread>
 #include <vector>
 
 #define CHECK(cond) do { \
@@ -408,6 +409,172 @@ int main() {
             CHECK(proc->exportUserBanksZip(zipOut) && zipOut.existsAsFile() && zipOut.getSize() > 256);
             proc->renameUserBank(createdBankId, "CZ1 Vault V2");
             proc->deleteUserBank(proc->currentBankId());
+        }
+
+        // Wave 3.1: 100% All-Parameter getValueForText(getText(norm)) 1-Step Round-Trip + Bare Unitless Inputs
+        {
+            for (auto* rawP : proc->getParameters()) {
+                auto* rp = dynamic_cast<juce::RangedAudioParameter*>(rawP);
+                if (rp == nullptr)
+                    continue;
+                if (auto* ch = dynamic_cast<juce::AudioParameterChoice*>(rp)) {
+                    const int n = ch->choices.size();
+                    const float stepTol = 0.5f / static_cast<float>(std::max(1, n - 1));
+                    for (int i = 0; i < n; ++i) {
+                        const float norm = (n <= 1) ? 0.0f : (static_cast<float>(i) / static_cast<float>(n - 1));
+                        const juce::String txt = rp->getText(norm, 64);
+                        const float parsedNorm = MidiCcMapping::parseParameterTextToNormalized(*rp, txt);
+                        CHECK(std::isfinite(parsedNorm) && std::abs(parsedNorm - norm) <= stepTol + 1e-4f);
+                    }
+                    continue;
+                }
+                if (auto* ip = dynamic_cast<juce::AudioParameterInt*>(rp)) {
+                    const auto ir = ip->getRange();
+                    const float stepTol = 0.5f / static_cast<float>(std::max(1, ir.getEnd() - ir.getStart()));
+                    for (int v = ir.getStart(); v <= ir.getEnd(); ++v) {
+                        const float norm = std::clamp(rp->convertTo0to1(static_cast<float>(v)), 0.0f, 1.0f);
+                        const juce::String txt = rp->getText(norm, 64);
+                        const float parsedNorm = MidiCcMapping::parseParameterTextToNormalized(*rp, txt);
+                        CHECK(std::isfinite(parsedNorm) && std::abs(parsedNorm - norm) <= stepTol + 1e-4f);
+                    }
+                    continue;
+                }
+                const auto rng = rp->getNormalisableRange();
+                const float zeroNorm = (rng.start < 0.0f && rng.end > 0.0f)
+                    ? std::clamp(rp->convertTo0to1(0.0f), 0.0f, 1.0f)
+                    : 0.5f;
+                const float probes[5] = {0.0f, rp->getDefaultValue(), 0.5f, zeroNorm, 1.0f};
+                const float steps = (rng.interval > 0.0f) ? std::round((rng.end - rng.start) / rng.interval) : 1000.0f;
+                const float stepTol = 1.001f / std::max(1.0f, steps);
+                for (float probe : probes) {
+                    const float snappedPlain = rng.snapToLegalValue(rng.convertFrom0to1(std::clamp(probe, 0.0f, 1.0f)));
+                    const float snappedNorm = std::clamp(rng.convertTo0to1(snappedPlain), 0.0f, 1.0f);
+                    const juce::String txt = rp->getText(snappedNorm, 64);
+                    const float parsedNorm = MidiCcMapping::parseParameterTextToNormalized(*rp, txt);
+                    const float parsedSnapped = std::clamp(
+                        rng.convertTo0to1(rng.snapToLegalValue(rng.convertFrom0to1(parsedNorm))), 0.0f, 1.0f);
+                    CHECK(std::isfinite(parsedNorm) && std::abs(parsedSnapped - snappedNorm) <= stepTol + 1e-5f);
+                }
+            }
+
+            // Bare unitless inputs ("0", "-1", "+1", "50", "1", "+12")
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kOctave, "-1")
+                  && proc->midiCc().formattedValueFor(cz1::ParamIds::kOctave) == "-1 Oct");
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kOctave, "0")
+                  && proc->midiCc().formattedValueFor(cz1::ParamIds::kOctave) == "0 Oct");
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kOctave, "+1")
+                  && proc->midiCc().formattedValueFor(cz1::ParamIds::kOctave) == "+1 Oct");
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kChorusDepth, "50")
+                  && proc->midiCc().formattedValueFor(cz1::ParamIds::kChorusDepth) == "50%");
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kChorusDepth, "1")
+                  && proc->midiCc().formattedValueFor(cz1::ParamIds::kChorusDepth) == "1%");
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::kBendRange, "+12")
+                  && proc->midiCc().formattedValueFor(cz1::ParamIds::kBendRange) == "12 st");
+            CHECK(proc->midiCc().applyTextValue(cz1::ParamIds::lineParam(1, "wave1"), "1")
+                  && proc->midiCc().formattedValueFor(cz1::ParamIds::lineParam(1, "wave1")) == "1 Sawtooth");
+        }
+
+        // Wave 3.2: "Reset to Default" & Cz1RotaryKnob double-click clear live MIDI CC override when host == default
+        if (auto* vibP = dynamic_cast<juce::RangedAudioParameter*>(proc->apvts().getParameter(cz1::ParamIds::kVibDepth))) {
+            const float defNorm = vibP->getDefaultValue();
+            const int defVal = juce::roundToInt(vibP->convertFrom0to1(defNorm));
+            vibP->setValueNotifyingHost(defNorm);
+            proc->midiCc().assignCc(cz1::ParamIds::kVibDepth, 74);
+            proc->midiCc().applyCc(74, 127);
+            CHECK(juce::roundToInt(proc->midiCc().valueFor(cz1::ParamIds::kVibDepth)) == 99);
+            CHECK(proc->readCurrentPatchFromApvts().vibratoDepth == 99);
+
+            const auto revBefore = proc->midiCc().revision();
+            proc->midiCc().resetParamToDefault(cz1::ParamIds::kVibDepth);
+            CHECK(proc->midiCc().revision() != revBefore);
+            CHECK(juce::roundToInt(proc->midiCc().valueFor(cz1::ParamIds::kVibDepth)) == defVal);
+            CHECK(proc->readCurrentPatchFromApvts().vibratoDepth == defVal);
+
+            // Re-override via CC 74 and verify Cz1RotaryKnob double-click clears CC override even when host == default
+            proc->midiCc().applyCc(74, 100);
+            CHECK(proc->readCurrentPatchFromApvts().vibratoDepth > defVal + 20);
+            cz1_ui::Cz1RotaryKnob testKnob(proc->apvts(), cz1::ParamIds::kVibDepth, "DEPTH", "Vibrato Depth");
+            testKnob.setBounds(0, 0, 56, 68);
+            const auto src = juce::Desktop::getInstance().getMainMouseSource();
+            const juce::MouseEvent dblEv(src, {28.0f, 34.0f}, juce::ModifierKeys(juce::ModifierKeys::leftButtonModifier),
+                                         1.0f, 0.0f, 0.0f, 0.0f, 0.0f, &testKnob, &testKnob,
+                                         juce::Time::getCurrentTime(), {28.0f, 34.0f}, juce::Time::getCurrentTime(), 2, false);
+            testKnob.mouseDoubleClick(dblEv);
+            CHECK(proc->readCurrentPatchFromApvts().vibratoDepth == defVal);
+            proc->midiCc().assignCc(cz1::ParamIds::kVibDepth, -1);
+        }
+
+        // Wave 3.3: Adversarial Patch/Bank Names, Filename Sanitization & PatchBrowser 0-Result + Esc Clear
+        {
+            proc->createUserBank(": * ? \" /");
+            const auto advBankId = proc->currentBankId();
+            CHECK(advBankId != "cz1_alan_m_a" && advBankId != "user_");
+            proc->savePatchToUserBank("   ", "Lead", false, advBankId);
+            CHECK(proc->currentPatchName().trim().isNotEmpty());
+            const juce::String advName = "Lead / Bass : * ? \"A>B\" 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_64CH";
+            proc->savePatchToUserBank(advName, "Lead", true, advBankId);
+            CHECK(proc->currentPatchName().length() <= 16 && proc->currentPatchName().isNotEmpty());
+            const auto wavAdv = proc->renderWavPreviewClip();
+            CHECK(wavAdv.existsAsFile() && !wavAdv.getFileName().startsWithChar('.'));
+            wavAdv.deleteFile();
+            proc->deleteUserBank(advBankId);
+
+            auto edWave3 = std::make_unique<cz1_plugin::OpenAMCZ1Editor>(*proc);
+            edWave3->openPatchBrowser();
+            auto* pb = edWave3->patchBrowser();
+            CHECK(pb != nullptr && edWave3->isPatchBrowserOpen());
+            pb->setSearchText("__no_such_cz1_patch_xyz__");
+            CHECK(pb->filteredPatches().empty());
+            CHECK(pb->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)));
+            CHECK(edWave3->isPatchBrowserOpen() && pb->searchText().isEmpty() && !pb->filteredPatches().empty());
+            CHECK(pb->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !edWave3->isPatchBrowserOpen());
+
+            // Wave 3.4: Concurrent processBlock + MIDI/CC + Rapid 0.5x..2.0x Resize, 6 Env Tabs & Overlay Stress
+            std::atomic<bool> stopAudio{false};
+            std::atomic<bool> audioFinite{true};
+            std::thread audioThread([&]() {
+                juce::AudioBuffer<float> abuf(2, 128);
+                int step = 0;
+                while (!stopAudio.load(std::memory_order_relaxed)) {
+                    juce::MidiBuffer midi;
+                    if (step % 6 == 0)
+                        midi.addEvent(juce::MidiMessage::noteOn(1, 48 + (step % 24), uint8_t(104)), 0);
+                    if (step % 6 == 3)
+                        midi.addEvent(juce::MidiMessage::noteOff(1, 48 + ((step - 3) % 24)), 64);
+                    midi.addEvent(juce::MidiMessage::controllerEvent(1, 1, (step * 9) & 127), 16);
+                    midi.addEvent(juce::MidiMessage::controllerEvent(1, 74, (step * 15) & 127), 32);
+                    abuf.clear();
+                    proc->processBlock(abuf, midi);
+                    for (int ch = 0; ch < 2; ++ch) {
+                        const float* d = abuf.getReadPointer(ch);
+                        for (int i = 0; i < 128; ++i) {
+                            if (!std::isfinite(d[i]))
+                                audioFinite.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                    ++step;
+                }
+            });
+
+            static constexpr float kScales[] = {0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 0.85f, 1.0f};
+            for (int iter = 0; iter < 3; ++iter) {
+                for (float sc : kScales) {
+                    edWave3->setZoomScale(sc);
+                    edWave3->selectEnvelopeTab(iter % 6);
+                    edWave3->setKeybedVisible((iter % 2) == 0);
+                    edWave3->openPatchBrowser();
+                    edWave3->syncUiNow();
+                    edWave3->closePatchBrowser();
+                    edWave3->openSettingsDialog();
+                    edWave3->setSettingsTabIndex(iter % 4);
+                    edWave3->closeSettingsDialog();
+                }
+            }
+            edWave3->setKeybedVisible(true);
+            edWave3->setZoomScale(1.0f);
+            stopAudio.store(true, std::memory_order_relaxed);
+            audioThread.join();
+            CHECK(audioFinite.load());
         }
     }
 

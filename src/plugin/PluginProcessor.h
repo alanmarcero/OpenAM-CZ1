@@ -371,6 +371,7 @@ private:
     int rtAftertouch7_ = 0;
     int rtMidiActivityHold_ = 0;
     int rtHwSyncCooldownBlocks_ = 0;
+    std::uint32_t rtLastCcRev_ = 0u;
     bool bypassReleased_ = false;
     bool showcaseFreezeScope_ = false;
     double sampleRate_ = 48000.0;

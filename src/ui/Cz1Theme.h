@@ -419,6 +419,13 @@ public:
         auto* p = apvts_.getParameter(paramId_);
         if (p == nullptr)
             return;
+        if (e.mods.isCommandDown() || e.mods.isCtrlDown()) {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(p->getDefaultValue());
+            p->endChangeGesture();
+            if (onUndo) onUndo(paramId_);
+            return;
+        }
         dragging_ = true;
         lastDragPt_ = e.position;
         accumNorm_ = p->getValue();
