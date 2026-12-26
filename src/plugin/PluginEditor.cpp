@@ -209,6 +209,15 @@ void OpenAMCZ1Editor::paint(juce::Graphics& g) {
     g.fillAll(cz1_ui::Palette::kChassisBot);
 }
 
+void OpenAMCZ1Editor::paintOverChildren(juce::Graphics& g) {
+    if (dragOver_) {
+        g.setColour(cz1_ui::Palette::kTurquoise.withAlpha(0.18f));
+        g.fillRect(getLocalBounds());
+        g.setColour(cz1_ui::Palette::kTurquoise);
+        g.drawRect(getLocalBounds().reduced(2), 2);
+    }
+}
+
 void OpenAMCZ1Editor::resized() {
 }
 
@@ -272,6 +281,11 @@ void OpenAMCZ1Editor::syncUiNow() {
     if (bottomDeck_.isVisible())
         bottomDeck_.syncFromProcessor(snap);
 
+    if (browserDrawer_ && browserDrawer_->isVisible()) {
+        browserDrawer_->setCurrentPatchUri(proc_.currentBankId() + "::" + juce::String(proc_.currentPatchIndex()),
+                                           proc_.isPatchDirty());
+    }
+
     if (hoveredParamId_.isNotEmpty())
         handleParamHover(hoveredParamId_, hoveredDesc_);
 }
@@ -300,19 +314,51 @@ void OpenAMCZ1Editor::openPatchBrowser() {
                 auditionHeldNote_ = -1;
             }
         };
-        cb.onSavePatch   = [this](const juce::String& nm, const juce::String& cat) { proc_.savePatchToUserBank(nm, cat, false); };
-        cb.onSavePatchAs = [this](const juce::String& nm, const juce::String& cat) { proc_.savePatchToUserBank(nm, cat, true); };
-        cb.onRevertPatch = [this]() { proc_.revertCurrentPatch(); };
-        cb.onInitPatch   = [this]() { proc_.loadInitPatch(); };
-        cb.onMutatePatch = [this](float amt) { proc_.loadMutatedPatch(amt); };
+        cb.onSavePatch = [this](const juce::String& nm, const juce::String& cat) {
+            const auto prefBank = browserDrawer_ ? browserDrawer_->selectedUserBankId() : juce::String{};
+            proc_.savePatchToUserBank(nm, cat, false, prefBank);
+            if (browserDrawer_) browserDrawer_->reload();
+            syncUiNow();
+        };
+        cb.onSavePatchAs = [this](const juce::String& nm, const juce::String& cat) {
+            const auto prefBank = browserDrawer_ ? browserDrawer_->selectedUserBankId() : juce::String{};
+            proc_.savePatchToUserBank(nm, cat, true, prefBank);
+            if (browserDrawer_) browserDrawer_->reload();
+            syncUiNow();
+        };
+        cb.onRevertPatch = [this]() { proc_.revertCurrentPatch(); syncUiNow(); };
+        cb.onInitPatch   = [this]() { proc_.loadInitPatch(); syncUiNow(); };
+        cb.onMutatePatch = [this](float amt) { proc_.loadMutatedPatch(amt); syncUiNow(); };
         cb.onCopyPatch   = [this]() { proc_.copyPatchToClipboard(); };
-        cb.onPastePatch  = [this]() { proc_.pastePatchFromClipboard(); };
+        cb.onPastePatch  = [this]() { proc_.pastePatchFromClipboard(); syncUiNow(); };
         cb.onImportFiles = [this]() { browseImportSysex(); };
         cb.onExportSyx   = [this]() { browseExportSysex(); };
-        cb.onCreateUserBank    = [this](const juce::String& nm) { proc_.createUserBank(nm); };
-        cb.onRenameUserBank    = [this](const juce::String& id, const juce::String& nm) { proc_.renameUserBank(id, nm); };
+        cb.onExportZip   = [this]() { browseExportZipPack(); };
+        cb.onExportBank  = [this](const juce::String& bankId) { browseExportBankById(bankId); };
+        cb.onCreateUserBank = [this](const juce::String& nm) {
+            proc_.createUserBank(nm);
+            syncUiNow();
+        };
+        cb.onRenameUserBank = [this](const juce::String& id, const juce::String& nm) {
+            proc_.renameUserBank(id, nm);
+            syncUiNow();
+        };
         cb.onDuplicateUserBank = [this](const juce::String& id) { proc_.duplicateUserBank(id); };
-        cb.onDeleteUserBank    = [this](const juce::String& id) { proc_.deleteUserBank(id); };
+        cb.onDeleteUserBank = [this](const juce::String& id) {
+            proc_.deleteUserBank(id);
+            syncUiNow();
+        };
+        cb.onRenameUserPatch = [this](const suite::PatchRecord& rec, const juce::String& newName) {
+            proc_.renameUserPatch(rec.bankId, rec.slotIndex, newName);
+            syncUiNow();
+        };
+        cb.onDuplicateUserPatch = [this](const suite::PatchRecord& rec) {
+            proc_.duplicateUserPatch(rec.bankId, rec.slotIndex);
+        };
+        cb.onDeleteUserPatch = [this](const suite::PatchRecord& rec) {
+            proc_.deleteUserPatch(rec.bankId, rec.slotIndex);
+            syncUiNow();
+        };
         cb.onLoadCartridge     = [this](const juce::String&) { browseForRomOrCart(); };
         cb.onRescan            = [this]() { proc_.rescanUserBanks(); };
         cb.onAddExternalFolder = [this](const juce::File& f) {
@@ -331,8 +377,19 @@ void OpenAMCZ1Editor::openPatchBrowser() {
 
         browserDrawer_ = std::make_unique<suite::PatchBrowserComponent>(proc_.patchManager(), std::move(cb));
         browserDrawer_->setTheme(suite::ToolbarTheme::forTheme(proc_.extendedSettings().theme, cz1_ui::Palette::kTurquoise));
+        browserDrawer_->setExportButtonLabels("Exp .syx",
+                                              "Export CZ-1 Single Tone (296B), Legacy CZ-101 Tone (264B), or 64-Tone Bank (.syx)",
+                                              "Exp .zip",
+                                              "Export portable .zip soundbank pack of User Banks & metadata");
+        browserDrawer_->setImportBankCtaText("Import CZ .SYX / .BIN / .ZIP...",
+                                             "Import one or more CZ-1 / CZ-101 .syx/.bin files or .zip soundbank archives");
         rootCanvas_.addAndMakeVisible(*browserDrawer_);
+    } else {
+        proc_.rescanUserBanks();
     }
+    browserDrawer_->setCurrentPatchUri(proc_.currentBankId() + "::" + juce::String(proc_.currentPatchIndex()),
+                                       proc_.isPatchDirty());
+    browserDrawer_->reload();
     browserDrawer_->setVisible(true);
     browserDrawer_->toFront(true);
     updateWindowDimensions();
@@ -375,8 +432,20 @@ void OpenAMCZ1Editor::openSettingsDialog() {
         [this]() { browseBackupNvram(); },
         [this]() { browseRestoreNvram(); });
 
+    suite::ExtendedSettingsCapabilities caps;
+    caps.showQuality = false;
+    caps.showSafetyBuffer = false;
+    caps.showTurboMidi = false;
+    caps.showMulticore = false;
+    caps.showOpenGl = false;
+    caps.showMpe = false;
+    caps.showMacros = false;
+    caps.showVoicePriority = false;
+    caps.showAuthenticDac = false;
+    caps.showLimiterCeiling = true;
+
     settingsDrawer_ = std::make_unique<suite::ExtendedSettingsDialog>(
-        proc_.extendedSettings(), &proc_.midiCc(), &proc_.mtsClient(), hwInfo, std::move(cb), "OpenAM-CZ1");
+        proc_.extendedSettings(), &proc_.midiCc(), &proc_.mtsClient(), hwInfo, std::move(cb), "OpenAM-CZ1", caps);
     settingsDrawer_->setTheme(suite::ToolbarTheme::forTheme(proc_.extendedSettings().theme, cz1_ui::Palette::kTurquoise));
     rootCanvas_.addAndMakeVisible(*settingsDrawer_);
     settingsDrawer_->toFront(true);
@@ -414,36 +483,87 @@ void OpenAMCZ1Editor::browseForRomOrCart() {
 
 void OpenAMCZ1Editor::browseImportSysex() {
     fileChooser_ = std::make_unique<juce::FileChooser>(
-        "Import CZ-1 / CZ-101 SysEx or Cartridge Image (.syx / .bin / .zip)",
-        juce::File{}, "*.syx;*.bin;*.zip");
+        "Import CZ-1 / CZ-101 SysEx, Cartridge Image, or Soundbank Pack (.syx / .bin / .zip)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
+        "*.syx;*.bin;*.zip;*.SYX;*.BIN;*.ZIP");
     juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
-    fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+    fileChooser_->launchAsync(
+        juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
+            | juce::FileBrowserComponent::canSelectMultipleItems,
         [safe](const juce::FileChooser& fc) {
             if (safe == nullptr)
                 return;
-            const auto res = fc.getResult();
-            if (res == juce::File{})
+            const auto results = fc.getResults();
+            if (results.isEmpty())
                 return;
-            juce::String msg;
-            safe->proc_.importSysexOrCartFile(res, msg);
+            for (const auto& f : results) {
+                if (f.existsAsFile()) {
+                    juce::String msg;
+                    safe->proc_.importSysexOrCartFile(f, msg);
+                }
+            }
+            if (safe->browserDrawer_ && safe->browserDrawer_->isVisible())
+                safe->browserDrawer_->reload();
             safe->syncUiNow();
         });
 }
 
 void OpenAMCZ1Editor::browseExportSysex() {
+    juce::PopupMenu m;
+    m.addItem(1, "Export Active Single Tone (.syx, 296-byte CZ-1)");
+    m.addItem(2, "Export Single Tone Legacy (.syx, 264-byte CZ-101)");
+    m.addItem(3, "Export Active 64-Tone Bank (.syx)");
+    juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
+    m.showMenuAsync(juce::PopupMenu::Options{},
+        [safe](int sel) {
+            if (safe == nullptr || sel <= 0)
+                return;
+            if (sel == 3) {
+                safe->browseExportBankById(safe->proc_.currentBankId());
+                return;
+            }
+            const bool cz1Ext = (sel == 1);
+            const auto defName = juce::File::createLegalFileName(safe->proc_.currentPatchName()) + ".syx";
+            safe->fileChooser_ = std::make_unique<juce::FileChooser>(
+                cz1Ext ? "Export Active CZ-1 Tone as 296-Byte Hardware SysEx (.syx)"
+                       : "Export Active Tone as 264-Byte Legacy CZ-101 SysEx (.syx)",
+                juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(defName),
+                "*.syx");
+            safe->fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+                [safe, cz1Ext](const juce::FileChooser& fc) {
+                    if (safe != nullptr && fc.getResult() != juce::File{})
+                        safe->proc_.exportCurrentPatchSysex(fc.getResult().withFileExtension(".syx"), cz1Ext);
+                });
+        });
+}
+
+void OpenAMCZ1Editor::browseExportBankById(const juce::String& bankId) {
+    const auto baseTitle = bankId.isNotEmpty()
+        ? proc_.patchManager().bankNameForId(bankId)
+        : proc_.patchManager().bankNameForId(proc_.currentBankId());
+    const auto defName = juce::File::createLegalFileName(baseTitle.isEmpty() ? "OpenAM_CZ1_Bank" : baseTitle) + ".syx";
     fileChooser_ = std::make_unique<juce::FileChooser>(
-        "Export Active CZ-1 Tone as 296-Byte Hardware SysEx (.syx)",
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
-            .getChildFile(juce::File::createLegalFileName(proc_.currentPatchName()) + ".syx"),
+        "Export CZ-1 64-Tone Bank SysEx (.syx)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(defName),
         "*.syx");
     juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
     fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+        [safe, bankId](const juce::FileChooser& fc) {
+            if (safe != nullptr && fc.getResult() != juce::File{})
+                safe->proc_.exportBankByIdSysex(bankId, fc.getResult().withFileExtension(".syx"), true);
+        });
+}
+
+void OpenAMCZ1Editor::browseExportZipPack() {
+    fileChooser_ = std::make_unique<juce::FileChooser>(
+        "Export OpenAM-CZ1 Soundbank Pack (.zip)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("OpenAM-CZ1_UserBanks.zip"),
+        "*.zip");
+    juce::Component::SafePointer<OpenAMCZ1Editor> safe(this);
+    fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
         [safe](const juce::FileChooser& fc) {
-            if (safe == nullptr)
-                return;
-            const auto res = fc.getResult();
-            if (res != juce::File{})
-                safe->proc_.exportCurrentPatchSysex(res, true);
+            if (safe != nullptr && fc.getResult() != juce::File{})
+                safe->proc_.exportUserBanksZip(fc.getResult().withFileExtension(".zip"));
         });
 }
 
@@ -469,6 +589,41 @@ void OpenAMCZ1Editor::browseRestoreNvram() {
             if (safe != nullptr && fc.getResult() != juce::File{})
                 safe->proc_.restoreNvram(fc.getResult());
         });
+}
+
+bool OpenAMCZ1Editor::isInterestedInFileDrag(const juce::StringArray& files) {
+    for (const auto& path : files) {
+        const juce::File f(path);
+        if (f.isDirectory() || f.hasFileExtension(".syx;.bin;.rom;.zip"))
+            return true;
+    }
+    return false;
+}
+
+void OpenAMCZ1Editor::fileDragEnter(const juce::StringArray&, int, int) {
+    dragOver_ = true;
+    repaint();
+}
+
+void OpenAMCZ1Editor::fileDragExit(const juce::StringArray&) {
+    dragOver_ = false;
+    repaint();
+}
+
+void OpenAMCZ1Editor::filesDropped(const juce::StringArray& files, int, int) {
+    dragOver_ = false;
+    for (const auto& path : files) {
+        const juce::File f(path);
+        juce::String msg;
+        if (f.isDirectory())
+            proc_.loadRomOrCartridgeFile(f, msg);
+        else if (f.existsAsFile())
+            proc_.importSysexOrCartFile(f, msg);
+    }
+    if (browserDrawer_ && browserDrawer_->isVisible())
+        browserDrawer_->reload();
+    syncUiNow();
+    repaint();
 }
 
 } // namespace cz1_plugin

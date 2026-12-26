@@ -161,6 +161,17 @@ void Cz1StandaloneEngine::refreshWaveformsForChip(int chip) noexcept {
 double Cz1StandaloneEngine::noteToHz(double fractionalMidiNote) const noexcept {
     const double shifted = fractionalMidiNote + static_cast<double>(patch_.octave) * 12.0
                          + static_cast<double>(masterTuneCents_) / 100.0;
+    const double a4 = std::clamp<double>(a4Hz_, 400.0, 480.0);
+    if (customNoteHz_ != nullptr) {
+        const double clamped = std::clamp(shifted, 0.0, 127.0);
+        const int baseInt = static_cast<int>(std::floor(clamped));
+        const int nextInt = std::min(127, baseInt + 1);
+        const double frac = clamped - static_cast<double>(baseInt);
+        const double f0 = std::max(1.0, (*customNoteHz_)[static_cast<size_t>(baseInt)]);
+        const double f1 = std::max(1.0, (*customNoteHz_)[static_cast<size_t>(nextInt)]);
+        const double ratio = customHzApplyA4_ ? (a4 / 440.0) : 1.0;
+        return f0 * std::pow(f1 / f0, frac) * ratio;
+    }
     if (customNoteToHz_) {
         const int baseInt = std::clamp(static_cast<int>(std::floor(shifted)), 0, 127);
         const int nextInt = std::min(127, baseInt + 1);
@@ -169,7 +180,6 @@ double Cz1StandaloneEngine::noteToHz(double fractionalMidiNote) const noexcept {
         const double f1 = std::max(1.0, customNoteToHz_(nextInt));
         return f0 * std::pow(f1 / f0, frac);
     }
-    const double a4 = std::clamp<double>(a4Hz_, 400.0, 480.0);
     return a4 * std::pow(2.0, (shifted - 69.0) / 12.0);
 }
 

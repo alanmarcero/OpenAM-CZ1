@@ -38,6 +38,10 @@ public:
 
     // Tuning & voice modifiers from ExtendedSettings
     void setTuningCallback(std::function<double(int midiNote)> noteToHzFn);
+    void setNoteFrequencyTable(const std::array<double, 128>* customHz, bool applyA4Ratio = true) noexcept {
+        customNoteHz_ = customHz;
+        customHzApplyA4_ = applyA4Ratio;
+    }
     void setA4Hz(float a4Hz) noexcept { a4Hz_ = a4Hz; }
     void setMasterTuneCents(float cents) noexcept { masterTuneCents_ = cents; }
     void setPolyLimit(int maxVoices) noexcept;
@@ -108,6 +112,8 @@ private:
     float voiceSpread_ = 0.18f;
     float vintageDrift_ = 0.15f;
     int bendRangeOverride_ = -1; // -1 = use patch_.bendRange
+    const std::array<double, 128>* customNoteHz_ = nullptr;
+    bool customHzApplyA4_ = true;
     std::function<double(int)> customNoteToHz_;
 
     Cz1Patch patch_;

@@ -114,6 +114,13 @@ public:
         repaint();
     }
 
+    void setAvailable(bool avail) {
+        if (available_ == avail)
+            return;
+        available_ = avail;
+        repaint();
+    }
+
     void mouseDown(const juce::MouseEvent& e) override {
         menuGesture_ = e.mods.isPopupMenu() || e.mods.isAltDown();
         if (!menuGesture_)
@@ -153,16 +160,41 @@ public:
         g.fillRoundedRectangle(b.reduced(0.3f).translated(0.0f, 1.0f), 2.6f);
 
         juce::Colour topC, botC, inkC;
+        juce::Colour rimC(0x42ffffff);
+        float rimW = 0.8f;
         switch (style_) {
             case Style::Turquoise:
-                topC = ledActive_ ? Palette::kTurquoise.brighter(0.18f) : Palette::kTurquoise;
-                botC = Palette::kTurquoiseDark;
-                inkC = juce::Colour(0xff0c1515);
+                if (showLed_ && !ledActive_) {
+                    topC = available_ ? juce::Colour(0xff233737) : juce::Colour(0xff1b2323);
+                    botC = available_ ? juce::Colour(0xff162525) : juce::Colour(0xff131818);
+                    inkC = available_ ? juce::Colour(0xffbfe6e4) : juce::Colour(0xff778e8c);
+                    rimC = available_ ? Palette::kTurquoise.withAlpha(0.42f) : juce::Colour(0x28ffffff);
+                } else {
+                    topC = ledActive_ ? Palette::kTurquoise.brighter(0.20f) : Palette::kTurquoise;
+                    botC = Palette::kTurquoiseDark;
+                    inkC = juce::Colour(0xff0a1414);
+                    if (showLed_ && ledActive_) {
+                        rimC = juce::Colour(0xa8ffffff);
+                        rimW = 1.15f;
+                    }
+                }
                 break;
             case Style::Cream:
-                topC = Palette::kCreamTop;
-                botC = Palette::kCreamBot;
-                inkC = juce::Colour(0xff191614);
+                if (showLed_ && ledActive_) {
+                    topC = juce::Colour(0xfff5edd9);
+                    botC = juce::Colour(0xffd7ccb3);
+                    inkC = juce::Colour(0xff14110f);
+                    rimC = Palette::kCoral.withAlpha(0.88f);
+                    rimW = 1.35f;
+                } else if (showLed_) {
+                    topC = juce::Colour(0xffd2c8b2);
+                    botC = juce::Colour(0xffb4aa93);
+                    inkC = juce::Colour(0xff221e1b);
+                } else {
+                    topC = Palette::kCreamTop;
+                    botC = Palette::kCreamBot;
+                    inkC = juce::Colour(0xff191614);
+                }
                 break;
             case Style::Coral:
                 topC = Palette::kCoral;
@@ -176,9 +208,9 @@ public:
                 break;
             case Style::DarkPill:
             default:
-                topC = ledActive_ ? Palette::kTurquoise : juce::Colour(0xff2c2826);
-                botC = ledActive_ ? Palette::kTurquoiseDark : juce::Colour(0xff1c1918);
-                inkC = ledActive_ ? juce::Colour(0xff091313) : Palette::kInkBright;
+                topC = ledActive_ ? Palette::kTurquoise : (available_ ? juce::Colour(0xff2c2826) : juce::Colour(0xff211e1d));
+                botC = ledActive_ ? Palette::kTurquoiseDark : (available_ ? juce::Colour(0xff1c1918) : juce::Colour(0xff161413));
+                inkC = ledActive_ ? juce::Colour(0xff091313) : (available_ ? Palette::kInkBright : Palette::kInkMuted);
                 break;
         }
         if (over) {
@@ -190,8 +222,8 @@ public:
         g.setGradientFill(grad);
         g.fillRoundedRectangle(body, 2.4f);
 
-        g.setColour(juce::Colour(0x42ffffff));
-        g.drawRoundedRectangle(body.reduced(0.4f), 2.2f, 0.8f);
+        g.setColour(rimC);
+        g.drawRoundedRectangle(body.reduced(0.4f), 2.2f, rimW);
 
         g.setColour(inkC);
         g.setFont(Cz1Fonts::instance().condensedBold(std::clamp(body.getHeight() * 0.50f, 9.0f, 11.8f)));
@@ -202,6 +234,7 @@ private:
     Style style_ = Style::DarkPill;
     bool ledActive_ = false;
     bool showLed_ = false;
+    bool available_ = true;
     bool menuGesture_ = false;
 };
 

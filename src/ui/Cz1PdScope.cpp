@@ -88,27 +88,43 @@ void Cz1PdScope::paint(juce::Graphics& g) {
         auto strokeTransfer = [&](const cz1::Cz1Line& ln, uint16_t dcw10, juce::Colour col) {
             const uint8_t hwW = kUserToHwWave[ln.wave1 & 7u];
             juce::Path curve;
-            constexpr int kPts = 96;
+            constexpr int kPts = 512;
+            uint16_t prevDph = 0u;
+            float prevX = p.getX();
             for (int i = 0; i <= kPts; ++i) {
                 const float u = static_cast<float>(i) / static_cast<float>(kPts);
                 const uint16_t pos11 = static_cast<uint16_t>(std::min<int>(2047, int(u * 2047.0f)));
                 const uint16_t dph   = cz1::Upd933::distortPhase(hwW, pos11, dcw10);
                 const float x = p.getX() + u * p.getWidth();
                 const float y = p.getBottom() - (static_cast<float>(dph) / 2047.0f) * p.getHeight();
-                if (i == 0) curve.startNewSubPath(x, y); else curve.lineTo(x, y);
+                if (i == 0) {
+                    curve.startNewSubPath(x, y);
+                } else if (static_cast<int>(dph) + 384 < static_cast<int>(prevDph)) {
+                    // Cleanly terminate 2047 -> 0 phase wrap without drawing vertical flyback spikes!
+                    const float remTop = static_cast<float>(2047 - prevDph);
+                    const float stepSpan = std::max(1.0f, remTop + static_cast<float>(dph));
+                    const float xWrap = prevX + (remTop / stepSpan) * (x - prevX);
+                    curve.lineTo(xWrap, p.getY());
+                    curve.startNewSubPath(xWrap, p.getBottom());
+                    curve.lineTo(x, y);
+                } else {
+                    curve.lineTo(x, y);
+                }
+                prevDph = dph;
+                prevX = x;
             }
             g.setColour(col.withAlpha(0.24f));
-            g.strokePath(curve, juce::PathStrokeType(3.4f));
+            g.strokePath(curve, juce::PathStrokeType(3.1f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             g.setColour(col);
-            g.strokePath(curve, juce::PathStrokeType(1.5f));
+            g.strokePath(curve, juce::PathStrokeType(1.45f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
             // Resonance window overlay when wave1 or wave2 uses Resonance I/II/III
             const uint8_t winSrc = (ln.wave1 >= 5) ? ln.wave1
                                  : ((ln.wave2 >= 6 && ln.wave2 <= 8) ? static_cast<uint8_t>(ln.wave2 - 1) : 0);
             if (winSrc >= 5) {
                 juce::Path winPath;
-                for (int i = 0; i <= 64; ++i) {
-                    const float u = static_cast<float>(i) / 64.0f;
+                for (int i = 0; i <= 256; ++i) {
+                    const float u = static_cast<float>(i) / 256.0f;
                     const uint16_t pos11 = static_cast<uint16_t>(u * 2047.0f);
                     const uint16_t wVal  = cz1::Upd933::computeWindow(kUserToHwWin[winSrc & 7u], pos11);
                     const float gain = static_cast<float>(0x800u - wVal) / 2048.0f;
@@ -116,8 +132,8 @@ void Cz1PdScope::paint(juce::Graphics& g) {
                     const float y = p.getBottom() - gain * p.getHeight();
                     if (i == 0) winPath.startNewSubPath(x, y); else winPath.lineTo(x, y);
                 }
-                g.setColour(Palette::kResoAmber.withAlpha(0.82f));
-                g.strokePath(winPath, juce::PathStrokeType(1.1f));
+                g.setColour(Palette::kResoAmber.withAlpha(0.86f));
+                g.strokePath(winPath, juce::PathStrokeType(1.25f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             }
         };
 
@@ -159,7 +175,7 @@ void Cz1PdScope::paint(juce::Graphics& g) {
             const uint8_t winWave = (wA >= 5) ? wA : ((wB >= 5) ? wB : 0u);
 
             juce::Path wf;
-            constexpr int kPts = 180;
+            constexpr int kPts = 512;
             for (int i = 0; i <= kPts; ++i) {
                 const float u = static_cast<float>(i) / static_cast<float>(kPts);
                 const bool secondCycle = (u >= 0.5f);
@@ -171,9 +187,9 @@ void Cz1PdScope::paint(juce::Graphics& g) {
                 if (i == 0) wf.startNewSubPath(x, y); else wf.lineTo(x, y);
             }
             g.setColour(col.withAlpha(0.22f * alphaScale));
-            g.strokePath(wf, juce::PathStrokeType(3.2f));
-            g.setColour(col.withAlpha(0.92f * alphaScale));
-            g.strokePath(wf, juce::PathStrokeType(1.45f));
+            g.strokePath(wf, juce::PathStrokeType(3.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setColour(col.withAlpha(0.94f * alphaScale));
+            g.strokePath(wf, juce::PathStrokeType(1.45f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
         };
 
         if (showL2)

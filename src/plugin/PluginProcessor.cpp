@@ -66,10 +66,8 @@ OpenAMCZ1Processor::OpenAMCZ1Processor(const ProcessorOptions& opts)
         {"rc30", "Cartridge RC-30", {}}
     });
 
-    standalone_.setTuningCallback([this](int midiNote) {
-        return tuningTable_.noteToHz(midiNote, &mtsClient_);
-    });
-    tuningTable_.resetTo12Tet(settings_.rt.masterTuneA4Hz, settings_.rt.masterTuneCents);
+    clearActiveNoteMapRt();
+    rebuildCustomTuningTable();
 
     initBanksAndColdBoot();
     pushRtSettings();
@@ -489,11 +487,15 @@ void OpenAMCZ1Processor::parameterChanged(const juce::String& paramID, float) {
         lastSession_->markDirty();
 }
 
-void OpenAMCZ1Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
+void OpenAMCZ1Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     sampleRate_ = (std::isfinite(sampleRate) && sampleRate >= 8000.0) ? sampleRate : 48000.0;
-    const int cap = std::max(512, samplesPerBlock * 2);
-    scratchL_.assign(static_cast<size_t>(cap), 0.0f);
-    scratchR_.assign(static_cast<size_t>(cap), 0.0f);
+    scratchL_.fill(0.0f);
+    scratchR_.fill(0.0f);
+    clearActiveNoteMapRt();
+    rtHeldLo_ = 0u;
+    rtHeldHi_ = 0u;
+    deferredMidi_.ensureSize(4096);
+    deferredMidi_.clear();
     hwMidiOutScratch_.reserve(1024);
 
     standalone_.prepare(sampleRate_);
@@ -515,6 +517,8 @@ void OpenAMCZ1Processor::releaseResources() {
 }
 
 bool OpenAMCZ1Processor::isBusesLayoutSupported(const BusesLayout& layouts) const {
+    if (!layouts.getMainInputChannelSet().isDisabled())
+        return false;
     const auto out = layouts.getMainOutputChannelSet();
     return out == juce::AudioChannelSet::stereo() || out == juce::AudioChannelSet::mono();
 }
@@ -522,9 +526,18 @@ bool OpenAMCZ1Processor::isBusesLayoutSupported(const BusesLayout& layouts) cons
 void OpenAMCZ1Processor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
     if (!bypassReleased_) {
         standalone_.allSoundOff();
-        std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
-        if (lk.owns_lock() && board_->isReady())
-            board_->allSoundOff();
+        analogUnison_.reset();
+        postFx_.reset();
+        limiter_.reset();
+        {
+            std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
+            if (lk.owns_lock() && board_->isReady())
+                board_->allSoundOff();
+        }
+        rtHeldLo_ = 0u;
+        rtHeldHi_ = 0u;
+        clearActiveNoteMapRt();
+        publishSnapshotRt(false, readCurrentPatchFromApvts(), 0.0f);
         bypassReleased_ = true;
     }
     buffer.clear();
@@ -600,6 +613,7 @@ void OpenAMCZ1Processor::drainUiCommandsRt(bool useHwBoard) noexcept {
             case UiCmd::Type::Panic:
                 rtHeldLo_ = 0u;
                 rtHeldHi_ = 0u;
+                clearActiveNoteMapRt();
                 standalone_.allSoundOff();
                 if (useHwBoard)
                     board_->allSoundOff();
@@ -632,9 +646,21 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
         return;
     }
 
+    const int chIdx = std::clamp(msg.getChannel() - 1, 0, 15);
+    const auto scaleType = static_cast<suite::ScaleLockType>(std::clamp(rtSet.scaleLockType, 0, 11));
+
     if (msg.isNoteOn()) {
-        const int note = msg.getNoteNumber();
+        const int rawNote = std::clamp(msg.getNoteNumber(), 0, 127);
+        const int prevMapped = rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)];
+        if (prevMapped >= 0) {
+            updateHeldMaskRt(prevMapped, false);
+            standalone_.noteOff(prevMapped);
+            if (useHwBoard)
+                board_->keyOff(static_cast<uint8_t>(prevMapped));
+        }
+        const int note = suite::applyScaleLock(rawNote, rtSet.scaleLockRoot, scaleType);
         const int vel  = suite::shapeVelocity127(msg.getVelocity(), rtSet.velocityCurve);
+        rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)] = static_cast<int8_t>(note);
         updateHeldMaskRt(note, true);
         standalone_.noteOn(note, vel);
         if (useHwBoard)
@@ -643,7 +669,10 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
     }
 
     if (msg.isNoteOff()) {
-        const int note = msg.getNoteNumber();
+        const int rawNote = std::clamp(msg.getNoteNumber(), 0, 127);
+        const int stored = rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)];
+        rtActiveNoteMap_[static_cast<size_t>(chIdx)][static_cast<size_t>(rawNote)] = -1;
+        const int note = (stored >= 0) ? stored : suite::applyScaleLock(rawNote, rtSet.scaleLockRoot, scaleType);
         updateHeldMaskRt(note, false);
         standalone_.noteOff(note);
         if (useHwBoard)
@@ -660,7 +689,9 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
     }
 
     if (msg.isChannelPressure()) {
-        const int shaped = suite::shapeVelocity127(msg.getChannelPressureValue(), rtSet.aftertouchCurve);
+        const float shaped01 = suite::shapeCurve01(static_cast<float>(msg.getChannelPressureValue()) / 127.0f,
+                                                   rtSet.aftertouchCurve);
+        const int shaped = std::clamp(static_cast<int>(std::lround(shaped01 * 127.0f)), 0, 127);
         rtAftertouch7_ = shaped;
         standalone_.setAftertouch7(shaped);
         if (useHwBoard)
@@ -669,7 +700,9 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
     }
 
     if (msg.isAftertouch()) {
-        const int shaped = suite::shapeVelocity127(msg.getAfterTouchValue(), rtSet.aftertouchCurve);
+        const float shaped01 = suite::shapeCurve01(static_cast<float>(msg.getAfterTouchValue()) / 127.0f,
+                                                   rtSet.aftertouchCurve);
+        const int shaped = std::clamp(static_cast<int>(std::lround(shaped01 * 127.0f)), 0, 127);
         rtAftertouch7_ = shaped;
         standalone_.setAftertouch7(shaped);
         if (useHwBoard)
@@ -709,12 +742,14 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
         } else if (cc == 120) {
             rtHeldLo_ = 0u;
             rtHeldHi_ = 0u;
+            clearActiveNoteMapRt();
             standalone_.allSoundOff();
             if (useHwBoard)
                 board_->allSoundOff();
         } else if (cc == 123) {
             rtHeldLo_ = 0u;
             rtHeldHi_ = 0u;
+            clearActiveNoteMapRt();
             standalone_.allNotesOff();
             if (useHwBoard)
                 board_->allNotesOff();
@@ -732,6 +767,20 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
 
     const suite::RtSettings rtSet = rtSettingsBuf_.read();
     const cz1::Cz1Patch livePatch = readCurrentPatchFromApvts();
+
+    if (mtsClient_.hasMaster()) {
+        for (int n = 0; n < 128; ++n) {
+            const double h = mtsClient_.noteToHz(n, -1);
+            rtMtsHz_[static_cast<size_t>(n)] = (h > 1.0 && std::isfinite(h))
+                ? h
+                : (440.0 * std::exp2((double(n) - 69.0) / 12.0));
+        }
+        standalone_.setNoteFrequencyTable(&rtMtsHz_, false);
+    } else if (hasCustomTuning_.load(std::memory_order_acquire)) {
+        standalone_.setNoteFrequencyTable(&rtTuningHzBuf_.read(), true);
+    } else {
+        standalone_.setNoteFrequencyTable(nullptr, true);
+    }
 
     standalone_.setA4Hz(static_cast<float>(rtSet.masterTuneA4Hz));
     standalone_.setMasterTuneCents(static_cast<float>(rtSet.masterTuneCents));
@@ -782,55 +831,13 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         return;
     }
 
-    if (static_cast<int>(scratchL_.size()) < numSamples) {
-        scratchL_.resize(static_cast<size_t>(numSamples), 0.0f);
-        scratchR_.resize(static_cast<size_t>(numSamples), 0.0f);
-    }
-
-    float* outL = scratchL_.data();
-    float* outR = scratchR_.data();
-
     if (boardLock.owns_lock() && !deferredMidi_.isEmpty()) {
         for (const auto meta : deferredMidi_)
             processMidiSliceRt(meta.getMessage(), useHwBoard, rtSet);
         deferredMidi_.clear();
     }
 
-    // Sample-accurate MIDI slicing
-    int cursor = 0;
-    for (const auto meta : midiMessages) {
-        const int evPos = std::clamp(meta.samplePosition, 0, numSamples);
-        if (evPos > cursor) {
-            const int slice = evPos - cursor;
-            if (useHwBoard)
-                board_->renderFrames(outL + cursor, outR + cursor, slice);
-            else
-                standalone_.renderFrames(outL + cursor, outR + cursor, slice);
-            cursor = evPos;
-        }
-        processMidiSliceRt(meta.getMessage(), useHwBoard, rtSet);
-    }
-
-    if (cursor < numSamples) {
-        const int slice = numSamples - cursor;
-        if (useHwBoard)
-            board_->renderFrames(outL + cursor, outR + cursor, slice);
-        else
-            standalone_.renderFrames(outL + cursor, outR + cursor, slice);
-    }
-
-    midiMessages.clear();
-    if (useHwBoard && rtSet.midiOutEnabled) {
-        board_->popMidiOutBytes(hwMidiOutScratch_);
-        if (!hwMidiOutScratch_.empty())
-            midiOutFramer_.pushBytesToMidiBuffer(hwMidiOutScratch_.data(), hwMidiOutScratch_.size(), 0, midiMessages);
-    }
-
-    // Shared Analog Unison Ensemble stage
     auto unisonParams = unisonRefs_.read();
-    analogUnison_.process(outL, outR, numSamples, unisonParams);
-
-    // Optional studio Post-FX Rack (bypassed by default)
     double bpm = 120.0;
     if (auto* ph = getPlayHead()) {
         if (const auto pos = ph->getPosition()) {
@@ -838,40 +845,85 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
                 bpm = *hostBpm;
         }
     }
-    postFx_.process(outL, outR, numSamples, rtSet.postFx, bpm);
-
-    // Standalone Metronome & WAV Recorder tap
-    if (wrapperType == wrapperType_Standalone) {
-        auto& bridge = suite::StandaloneAudioBridge::instance();
-        bridge.mixMetronomeIfEnabled(outL, outR, numSamples, sampleRate_);
-        const float* recChs[2] = { outL, outR };
-        bridge.tapAudioBlock(recChs, 2, numSamples);
-    }
-
-    // Master Volume & Selectable Safety Limiter
     limiter_.setMasterVolumeDb(rtSet.masterVolumeDb);
     limiter_.setCeilingDb(rtSet.limiterCeilingDb);
     limiter_.setMode(suite::SafetyLimiter::effectiveMode(rtSet.limiterMode, rtSet.zeroLatencyMode));
-    limiter_.process(outL, outR, numSamples);
 
-    // Capture live stereo scope ring
-    if (!showcaseFreezeScope_) {
-        for (int i = 0; i < numSamples; i += 2) {
-            scopeRingL_[scopeWritePos_] = outL[i];
-            scopeRingR_[scopeWritePos_] = outR[i];
-            scopeWritePos_ = (scopeWritePos_ + 1u) & 255u;
+    for (int c = 2; c < numCh; ++c)
+        buffer.clear(c, 0, numSamples);
+
+    // Fixed-size stack/member chunked rendering (zero heap allocation regardless of host block size)
+    auto midiIt = midiMessages.cbegin();
+    const auto midiEnd = midiMessages.cend();
+
+    for (int chunkStart = 0; chunkStart < numSamples; chunkStart += kScratchFrames) {
+        const int chunkLen = std::min(kScratchFrames, numSamples - chunkStart);
+        const int chunkEnd = chunkStart + chunkLen;
+        const bool isLastChunk = (chunkEnd >= numSamples);
+        float* outL = scratchL_.data();
+        float* outR = scratchR_.data();
+
+        int localCursor = 0;
+        while (midiIt != midiEnd) {
+            const auto meta = *midiIt;
+            const int clampedPos = std::clamp(meta.samplePosition, 0, numSamples);
+            if (!isLastChunk && clampedPos >= chunkEnd)
+                break;
+            const int localPos = std::clamp(clampedPos - chunkStart, localCursor, chunkLen);
+            if (localPos > localCursor) {
+                const int slice = localPos - localCursor;
+                if (useHwBoard)
+                    board_->renderFrames(outL + localCursor, outR + localCursor, slice);
+                else
+                    standalone_.renderFrames(outL + localCursor, outR + localCursor, slice);
+                localCursor = localPos;
+            }
+            processMidiSliceRt(meta.getMessage(), useHwBoard, rtSet);
+            ++midiIt;
+        }
+
+        if (localCursor < chunkLen) {
+            const int slice = chunkLen - localCursor;
+            if (useHwBoard)
+                board_->renderFrames(outL + localCursor, outR + localCursor, slice);
+            else
+                standalone_.renderFrames(outL + localCursor, outR + localCursor, slice);
+        }
+
+        analogUnison_.process(outL, outR, chunkLen, unisonParams);
+        postFx_.process(outL, outR, chunkLen, rtSet.postFx, bpm);
+        limiter_.process(outL, outR, chunkLen);
+
+        if (wrapperType == wrapperType_Standalone) {
+            auto& bridge = suite::StandaloneAudioBridge::instance();
+            bridge.mixMetronomeIfEnabled(outL, outR, chunkLen, sampleRate_);
+            const float* recChs[2] = { outL, outR };
+            bridge.tapAudioBlock(recChs, 2, chunkLen);
+        }
+
+        if (!showcaseFreezeScope_) {
+            for (int i = 0; i < chunkLen; i += 2) {
+                scopeRingL_[scopeWritePos_] = outL[i];
+                scopeRingR_[scopeWritePos_] = outR[i];
+                scopeWritePos_ = (scopeWritePos_ + 1u) & 255u;
+            }
+        }
+
+        if (numCh >= 2) {
+            std::memcpy(buffer.getWritePointer(0) + chunkStart, outL, static_cast<size_t>(chunkLen) * sizeof(float));
+            std::memcpy(buffer.getWritePointer(1) + chunkStart, outR, static_cast<size_t>(chunkLen) * sizeof(float));
+        } else if (numCh == 1) {
+            float* mono = buffer.getWritePointer(0) + chunkStart;
+            for (int i = 0; i < chunkLen; ++i)
+                mono[i] = 0.5f * (outL[i] + outR[i]);
         }
     }
 
-    if (numCh >= 2) {
-        std::memcpy(buffer.getWritePointer(0), outL, static_cast<size_t>(numSamples) * sizeof(float));
-        std::memcpy(buffer.getWritePointer(1), outR, static_cast<size_t>(numSamples) * sizeof(float));
-        for (int c = 2; c < numCh; ++c)
-            buffer.clear(c, 0, numSamples);
-    } else if (numCh == 1) {
-        float* mono = buffer.getWritePointer(0);
-        for (int i = 0; i < numSamples; ++i)
-            mono[i] = 0.5f * (outL[i] + outR[i]);
+    midiMessages.clear();
+    if (useHwBoard && rtSet.midiOutEnabled) {
+        board_->popMidiOutBytes(hwMidiOutScratch_);
+        if (!hwMidiOutScratch_.empty())
+            midiOutFramer_.pushBytesToMidiBuffer(hwMidiOutScratch_.data(), hwMidiOutScratch_.size(), 0, midiMessages);
     }
 
     if (rtMidiActivityHold_ > 0)
@@ -1006,6 +1058,8 @@ void OpenAMCZ1Processor::setShowcaseState(const cz1::Cz1Patch& p, uint64_t heldL
         scopeRingL_[i] = tmpL[1536 + i * 2];
         scopeRingR_[i] = tmpR[1536 + i * 2];
     }
+    limiter_.prepare(48000.0);
+    limiter_.process(tmpL.data() + 1792, tmpR.data() + 1792, 256);
     scopeWritePos_ = 0;
     showcaseFreezeScope_ = true;
     publishSnapshotRt(false, p, 3.2f);
@@ -1146,6 +1200,50 @@ bool OpenAMCZ1Processor::restoreNvram(const juce::File& file) {
 }
 
 bool OpenAMCZ1Processor::importSysexOrCartFile(const juce::File& file, juce::String& outMessage) {
+    if (!file.existsAsFile()) {
+        outMessage = "File not found: " + file.getFileName();
+        return false;
+    }
+
+    if (file.hasFileExtension(".zip")) {
+        const auto tmp = patchManager_.zipCacheDirectory().getChildFile(
+            "imp_" + juce::String::toHexString(static_cast<juce::int64>(file.getFullPathName().hashCode64())));
+        std::vector<juce::File> extracted;
+        suite::PatchBankManager::extractZipToFolder(file, tmp, extracted, ".syx");
+        const juce::File dstDir = userBanksDir();
+        dstDir.createDirectory();
+        int importedBanks = 0;
+        juce::File lastSaved;
+        for (const auto& ef : extracted) {
+            juce::MemoryBlock em;
+            std::vector<cz1::RawCz1Tone> checkTones;
+            if (!ef.loadFileAsData(em) || em.getSize() == 0)
+                continue;
+            if (!cz1::parseSysexOrCartBytes(static_cast<const uint8_t*>(em.getData()), em.getSize(), checkTones)
+                || checkTones.empty()) {
+                continue;
+            }
+            const juce::File saved = dstDir.getChildFile(
+                juce::File::createLegalFileName(ef.getFileNameWithoutExtension()) + ".syx");
+            const auto bankSyx = cz1::encodeBankSysex(checkTones, 0, true);
+            if (saved.replaceWithData(bankSyx.data(), bankSyx.size())) {
+                lastSaved = saved;
+                ++importedBanks;
+            }
+        }
+        if (importedBanks > 0) {
+            scanUserBanksFromDisk();
+            rebuildPatchManager();
+            const juce::String newId = "user_" + lastSaved.getFileNameWithoutExtension()
+                .toLowerCase().retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789_-");
+            if (findBank(newId) != nullptr)
+                selectBankPatch(newId, 0);
+            outMessage = "Imported " + juce::String(importedBanks) + " CZ SysEx bank(s) from " + file.getFileName();
+            return true;
+        }
+        return loadRomOrCartridgeFile(file, outMessage);
+    }
+
     juce::MemoryBlock mb;
     if (!file.loadFileAsData(mb) || mb.getSize() == 0) {
         outMessage = "Could not read file: " + file.getFileName();
@@ -1155,7 +1253,7 @@ bool OpenAMCZ1Processor::importSysexOrCartFile(const juce::File& file, juce::Str
     std::vector<cz1::RawCz1Tone> tones;
     if (!cz1::parseSysexOrCartBytes(static_cast<const uint8_t*>(mb.getData()), mb.getSize(), tones)
         || tones.empty()) {
-        // Check if it is a .zip ROM or cartridge bundle
+        // Check if it is a ROM or cartridge image
         return loadRomOrCartridgeFile(file, outMessage);
     }
 
@@ -1195,12 +1293,46 @@ bool OpenAMCZ1Processor::exportCurrentPatchSysex(const juce::File& file, bool cz
 }
 
 bool OpenAMCZ1Processor::exportCurrentBankSysex(const juce::File& file, bool cz1Extended) const {
-    const auto* bank = findBank(currentBankId_);
+    return exportBankByIdSysex(currentBankId_, file, cz1Extended);
+}
+
+bool OpenAMCZ1Processor::exportBankByIdSysex(const juce::String& bankId,
+                                             const juce::File& file,
+                                             bool cz1Extended) const {
+    const auto* bank = findBank(bankId.isEmpty() ? currentBankId_ : bankId);
     if (bank == nullptr || bank->tones.empty())
         return false;
-    const auto syx = cz1::encodeBankSysex(bank->tones, 0, cz1Extended);
+    auto tones = bank->tones;
+    if (bank->id == currentBankId_ && currentPatchIdx_ >= 0
+        && static_cast<size_t>(currentPatchIdx_) < tones.size()) {
+        tones[static_cast<size_t>(currentPatchIdx_)] = cz1::packRawTone(readCurrentPatchFromApvts());
+    }
+    const auto syx = cz1::encodeBankSysex(tones, 0, cz1Extended);
     file.getParentDirectory().createDirectory();
     return file.replaceWithData(syx.data(), syx.size());
+}
+
+bool OpenAMCZ1Processor::exportUserBanksZip(const juce::File& zipFile) const {
+    std::vector<std::pair<juce::String, juce::File>> diskFiles;
+    std::vector<std::pair<juce::String, juce::MemoryBlock>> memFiles;
+
+    if (patchManager_.databaseFile().existsAsFile())
+        diskFiles.emplace_back("patch-db.json", patchManager_.databaseFile());
+
+    for (const auto& b : banks_) {
+        if (b.kind != suite::BankKind::User || b.tones.empty())
+            continue;
+        const auto syx = cz1::encodeBankSysex(b.tones, 0, true);
+        memFiles.emplace_back("UserBanks/" + juce::File::createLegalFileName(b.name) + ".syx",
+                              juce::MemoryBlock(syx.data(), syx.size()));
+    }
+    if (memFiles.empty()) {
+        const auto raw = cz1::packRawTone(readCurrentPatchFromApvts());
+        const auto syx = cz1::encodeSingleSysex(raw, static_cast<uint8_t>(currentPatchIdx_ & 0x3F), 0, true);
+        memFiles.emplace_back("UserBanks/" + juce::File::createLegalFileName(currentPatchName()) + ".syx",
+                              juce::MemoryBlock(syx.data(), syx.size()));
+    }
+    return suite::PatchBankManager::writeZipPack(zipFile, diskFiles, memFiles);
 }
 
 void OpenAMCZ1Processor::selectBankPatch(const juce::String& bankId, int slotIdx) {
@@ -1342,32 +1474,49 @@ void OpenAMCZ1Processor::saveUserBankToDisk(const StoredBank& bank) const {
 
 void OpenAMCZ1Processor::createUserBank(const juce::String& bankName) {
     const juce::String clean = bankName.trim().isEmpty() ? "User Bank" : bankName.trim();
-    const juce::File dst = userBanksDir().getChildFile(juce::File::createLegalFileName(clean) + ".syx");
+    const auto root = userBanksDir();
+    root.createDirectory();
+    juce::File dst = root.getChildFile(juce::File::createLegalFileName(clean) + ".syx");
+    if (dst.existsAsFile())
+        dst = root.getNonexistentChildFile(juce::File::createLegalFileName(clean), ".syx", true);
+
     StoredBank b;
     b.id = "user_" + dst.getFileNameWithoutExtension().toLowerCase().retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789_-");
-    b.name = clean;
+    b.name = dst.getFileNameWithoutExtension();
     b.kind = suite::BankKind::User;
     b.readOnly = false;
     b.backingFile = dst;
-    const auto initRaw = cz1::packRawTone(cz1::makeInitPatch());
-    b.tones.assign(64, initRaw);
+
+    auto starter = cz1::makeInitPatch();
+    std::snprintf(starter.name, sizeof(starter.name), "USER PD TONE");
+    const auto starterRaw = cz1::packRawTone(starter);
+    b.tones.assign(64, starterRaw);
+
+    const auto newId = b.id;
     saveUserBankToDisk(b);
     scanUserBanksFromDisk();
     rebuildPatchManager();
+    if (findBank(newId) != nullptr)
+        selectBankPatch(newId, 0);
 }
 
 void OpenAMCZ1Processor::renameUserBank(const juce::String& bankId, const juce::String& newName) {
     auto* b = findBankMut(bankId);
     if (b == nullptr || b->readOnly || newName.trim().isEmpty())
         return;
+    const bool wasCurrent = (currentBankId_ == bankId);
     const juce::File oldFile = b->backingFile;
     b->name = newName.trim();
     b->backingFile = userBanksDir().getChildFile(juce::File::createLegalFileName(b->name) + ".syx");
+    const juce::String newId = "user_" + b->backingFile.getFileNameWithoutExtension()
+        .toLowerCase().retainCharacters("abcdefghijklmnopqrstuvwxyz0123456789_-");
     saveUserBankToDisk(*b);
     if (oldFile.existsAsFile() && oldFile != b->backingFile)
         oldFile.deleteFile();
     scanUserBanksFromDisk();
     rebuildPatchManager();
+    if (wasCurrent && findBank(newId) != nullptr)
+        currentBankId_ = newId;
 }
 
 void OpenAMCZ1Processor::duplicateUserBank(const juce::String& bankId) {
@@ -1378,7 +1527,11 @@ void OpenAMCZ1Processor::duplicateUserBank(const juce::String& bankId) {
     dup.name = src->name + " Copy";
     dup.kind = suite::BankKind::User;
     dup.readOnly = false;
-    dup.backingFile = userBanksDir().getChildFile(juce::File::createLegalFileName(dup.name) + ".syx");
+    const auto root = userBanksDir();
+    root.createDirectory();
+    dup.backingFile = root.getChildFile(juce::File::createLegalFileName(dup.name) + ".syx");
+    if (dup.backingFile.existsAsFile())
+        dup.backingFile = root.getNonexistentChildFile(juce::File::createLegalFileName(dup.name), ".syx", true);
     saveUserBankToDisk(dup);
     scanUserBanksFromDisk();
     rebuildPatchManager();
@@ -1396,30 +1549,84 @@ void OpenAMCZ1Processor::deleteUserBank(const juce::String& bankId) {
         selectBankPatch(kBankIdAlanM, 0);
 }
 
-void OpenAMCZ1Processor::savePatchToUserBank(const juce::String& name, const juce::String& category, bool saveAsNew) {
+void OpenAMCZ1Processor::savePatchToUserBank(const juce::String& name,
+                                             const juce::String& category,
+                                             bool saveAsNew,
+                                             const juce::String& preferredBankId) {
     cz1::Cz1Patch p = readCurrentPatchFromApvts();
-    const juce::String cleanName = name.trim().isEmpty() ? currentPatchName() : name.trim();
-    std::snprintf(p.name, sizeof(p.name), "%s", cleanName.substring(0, 16).toRawUTF8());
+    const juce::String cleanName = (name.trim().isEmpty() ? currentPatchName() : name.trim()).substring(0, 16);
+    std::snprintf(p.name, sizeof(p.name), "%s", cleanName.toRawUTF8());
     {
         std::scoped_lock lk(metaMutex_);
-        currentPatchName_ = cleanName.substring(0, 16);
+        currentPatchName_ = cleanName;
     }
 
     const cz1::RawCz1Tone packed = cz1::packRawTone(p);
-    StoredBank* target = findBankMut(currentBankId_);
-    if (target == nullptr || target->readOnly) {
-        if (findBankMut("user_user_bank") == nullptr)
-            createUserBank("User Bank");
-        target = findBankMut("user_user_bank");
+    StoredBank* target = nullptr;
+    if (preferredBankId.isNotEmpty()) {
+        if (auto* pref = findBankMut(preferredBankId)) {
+            if (!pref->readOnly && pref->kind == suite::BankKind::User)
+                target = pref;
+        }
     }
-    if (target == nullptr)
+    if (target == nullptr && !saveAsNew) {
+        if (auto* cur = findBankMut(currentBankId_)) {
+            if (!cur->readOnly && cur->kind == suite::BankKind::User)
+                target = cur;
+        }
+    }
+    if (target == nullptr) {
+        for (auto& b : banks_) {
+            if (!b.readOnly && b.kind == suite::BankKind::User) {
+                target = &b;
+                break;
+            }
+        }
+    }
+    if (target == nullptr) {
+        createUserBank("User Bank");
+        target = findBankMut("user_user_bank");
+        if (target == nullptr) {
+            for (auto& b : banks_) {
+                if (!b.readOnly && b.kind == suite::BankKind::User) {
+                    target = &b;
+                    break;
+                }
+            }
+        }
+    }
+    if (target == nullptr || target->tones.empty())
         return;
 
-    int slot = std::clamp(currentPatchIdx_, 0, std::max(0, static_cast<int>(target->tones.size()) - 1));
-    if (saveAsNew && static_cast<int>(target->tones.size()) < 128) {
-        target->tones.push_back(packed);
-        slot = static_cast<int>(target->tones.size()) - 1;
-    } else if (!target->tones.empty()) {
+    auto isBlankUserTone = [](const cz1::RawCz1Tone& raw) {
+        const auto up = cz1::unpackRawTone(raw);
+        const auto nm = juce::String(up.name).trim().toUpperCase();
+        return nm.isEmpty() || nm == "USER PD TONE" || nm == "INIT PD TONE" || suite::isInitPatchName(nm);
+    };
+
+    const int n = static_cast<int>(target->tones.size());
+    int slot = std::clamp(currentPatchIdx_, 0, n - 1);
+    if (saveAsNew || target->id != currentBankId_) {
+        int chosen = -1;
+        const int startIdx = (target->id == currentBankId_) ? ((slot + 1) % n) : 0;
+        for (int step = 0; step < n; ++step) {
+            const int cand = (startIdx + step) % n;
+            if (isBlankUserTone(target->tones[static_cast<size_t>(cand)])) {
+                chosen = cand;
+                break;
+            }
+        }
+        if (chosen >= 0) {
+            slot = chosen;
+            target->tones[static_cast<size_t>(slot)] = packed;
+        } else if (n < 128) {
+            target->tones.push_back(packed);
+            slot = static_cast<int>(target->tones.size()) - 1;
+        } else {
+            slot = startIdx;
+            target->tones[static_cast<size_t>(slot)] = packed;
+        }
+    } else {
         target->tones[static_cast<size_t>(slot)] = packed;
     }
 
@@ -1438,6 +1645,66 @@ void OpenAMCZ1Processor::savePatchToUserBank(const juce::String& name, const juc
     }
 }
 
+void OpenAMCZ1Processor::renameUserPatch(const juce::String& bankId, int slotIndex, const juce::String& newName) {
+    const auto clean = newName.trim().substring(0, 16);
+    if (clean.isEmpty())
+        return;
+    auto* b = findBankMut(bankId);
+    if (b == nullptr || b->readOnly || slotIndex < 0 || static_cast<size_t>(slotIndex) >= b->tones.size())
+        return;
+    auto unpacked = cz1::unpackRawTone(b->tones[static_cast<size_t>(slotIndex)]);
+    std::snprintf(unpacked.name, sizeof(unpacked.name), "%s", clean.toRawUTF8());
+    b->tones[static_cast<size_t>(slotIndex)] = cz1::packRawTone(unpacked);
+    if (currentBankId_ == bankId && currentPatchIdx_ == slotIndex) {
+        currentCleanTone_ = b->tones[static_cast<size_t>(slotIndex)];
+        std::scoped_lock lk(metaMutex_);
+        currentPatchName_ = clean;
+    }
+    saveUserBankToDisk(*b);
+    rebuildPatchManager();
+}
+
+void OpenAMCZ1Processor::duplicateUserPatch(const juce::String& bankId, int slotIndex) {
+    auto* b = findBankMut(bankId);
+    if (b == nullptr || b->readOnly || slotIndex < 0 || static_cast<size_t>(slotIndex) >= b->tones.size())
+        return;
+    auto copyPatch = cz1::unpackRawTone(b->tones[static_cast<size_t>(slotIndex)]);
+    const juce::String dupName = (juce::String(copyPatch.name).trim().substring(0, 12) + " CPY").substring(0, 16);
+    std::snprintf(copyPatch.name, sizeof(copyPatch.name), "%s", dupName.toRawUTF8());
+    const auto packed = cz1::packRawTone(copyPatch);
+
+    const int n = static_cast<int>(b->tones.size());
+    int dstSlot = (slotIndex + 1) % n;
+    for (int step = 0; step < n; ++step) {
+        const int cand = (slotIndex + 1 + step) % n;
+        const auto up = cz1::unpackRawTone(b->tones[static_cast<size_t>(cand)]);
+        const auto nm = juce::String(up.name).trim().toUpperCase();
+        if (nm.isEmpty() || nm == "USER PD TONE" || nm == "INIT PD TONE" || suite::isInitPatchName(nm)) {
+            dstSlot = cand;
+            break;
+        }
+    }
+    b->tones[static_cast<size_t>(dstSlot)] = packed;
+    saveUserBankToDisk(*b);
+    rebuildPatchManager();
+}
+
+void OpenAMCZ1Processor::deleteUserPatch(const juce::String& bankId, int slotIndex) {
+    auto* b = findBankMut(bankId);
+    if (b == nullptr || b->readOnly || slotIndex < 0 || static_cast<size_t>(slotIndex) >= b->tones.size())
+        return;
+    auto blank = cz1::makeInitPatch();
+    std::snprintf(blank.name, sizeof(blank.name), "USER PD TONE");
+    b->tones[static_cast<size_t>(slotIndex)] = cz1::packRawTone(blank);
+    if (currentBankId_ == bankId && currentPatchIdx_ == slotIndex) {
+        currentCleanTone_ = b->tones[static_cast<size_t>(slotIndex)];
+        std::scoped_lock lk(metaMutex_);
+        currentPatchName_ = "USER PD TONE";
+    }
+    saveUserBankToDisk(*b);
+    rebuildPatchManager();
+}
+
 void OpenAMCZ1Processor::copyPatchToClipboard() {
     clipboardTone_ = cz1::packRawTone(readCurrentPatchFromApvts());
     hasClipboardTone_ = true;
@@ -1447,6 +1714,12 @@ void OpenAMCZ1Processor::pastePatchFromClipboard() {
     if (!hasClipboardTone_)
         return;
     const cz1::Cz1Patch p = cz1::unpackRawTone(clipboardTone_);
+    {
+        std::scoped_lock lk(metaMutex_);
+        const auto nm = juce::String(p.name).trim();
+        if (nm.isNotEmpty())
+            currentPatchName_ = nm;
+    }
     applyPatchToApvts(p, true);
     patchDirty_.store(true, std::memory_order_release);
     pushUndoSnapshot("paste_patch");
@@ -1597,11 +1870,41 @@ void OpenAMCZ1Processor::updateReportedLatency() {
     setLatencySamples(suite::SafetyLimiter::latencyForMode(effMode));
 }
 
+void OpenAMCZ1Processor::clearActiveNoteMapRt() noexcept {
+    for (auto& chMap : rtActiveNoteMap_)
+        chMap.fill(-1);
+}
+
+void OpenAMCZ1Processor::rebuildCustomTuningTable() {
+    tuningTable_.resetTo12Tet(440.0, 0.0);
+    bool loaded = false;
+    if (settings_.tunFilePath.isNotEmpty()) {
+        const juce::File f(settings_.tunFilePath);
+        if (f.existsAsFile())
+            loaded = tuningTable_.loadTunText(f.loadFileAsString().toStdString());
+    } else if (settings_.sclFilePath.isNotEmpty()) {
+        const juce::File sf(settings_.sclFilePath);
+        if (sf.existsAsFile()) {
+            std::string kbmText;
+            if (settings_.kbmFilePath.isNotEmpty()) {
+                const juce::File kf(settings_.kbmFilePath);
+                if (kf.existsAsFile())
+                    kbmText = kf.loadFileAsString().toStdString();
+            }
+            loaded = tuningTable_.loadSclText(sf.loadFileAsString().toStdString(), kbmText);
+        }
+    }
+    auto& slot = rtTuningHzBuf_.writeSlot();
+    for (int n = 0; n < 128; ++n)
+        slot[static_cast<size_t>(n)] = tuningTable_.noteToHz(n, nullptr);
+    rtTuningHzBuf_.publish();
+    hasCustomTuning_.store(loaded && tuningTable_.isCustomLoaded(), std::memory_order_release);
+}
+
 void OpenAMCZ1Processor::applyExtendedSettings(const suite::ExtendedSettings& s) {
     settings_ = s;
     keybedVisible_.store(settings_.keyboardVisible, std::memory_order_release);
-    if (!tuningTable_.isCustomLoaded())
-        tuningTable_.resetTo12Tet(settings_.rt.masterTuneA4Hz, settings_.rt.masterTuneCents);
+    rebuildCustomTuningTable();
     pushRtSettings();
     updateReportedLatency();
     if (lastSession_)
@@ -1720,16 +2023,18 @@ suite::HardwareRomInfo OpenAMCZ1Processor::buildHardwareRomInfo(
 bool OpenAMCZ1Processor::loadScalaFile(const juce::File& f) {
     if (!f.existsAsFile())
         return false;
-    const std::string sclText = f.loadFileAsString().toStdString();
+    suite::TuningTable probe;
     std::string kbmText;
     if (settings_.kbmFilePath.isNotEmpty()) {
         const juce::File kf(settings_.kbmFilePath);
         if (kf.existsAsFile())
             kbmText = kf.loadFileAsString().toStdString();
     }
-    if (!tuningTable_.loadSclText(sclText, kbmText))
+    if (!probe.loadSclText(f.loadFileAsString().toStdString(), kbmText))
         return false;
     settings_.sclFilePath = f.getFullPathName();
+    settings_.tunFilePath.clear();
+    rebuildCustomTuningTable();
     return true;
 }
 
@@ -1737,17 +2042,23 @@ bool OpenAMCZ1Processor::loadKbmFile(const juce::File& f) {
     if (!f.existsAsFile())
         return false;
     settings_.kbmFilePath = f.getFullPathName();
-    if (settings_.sclFilePath.isNotEmpty())
-        return loadScalaFile(juce::File(settings_.sclFilePath));
+    if (settings_.sclFilePath.isNotEmpty()) {
+        rebuildCustomTuningTable();
+        return hasCustomTuning_.load(std::memory_order_acquire);
+    }
     return true;
 }
 
 bool OpenAMCZ1Processor::loadTunFile(const juce::File& f) {
     if (!f.existsAsFile())
         return false;
-    if (!tuningTable_.loadTunText(f.loadFileAsString().toStdString()))
+    suite::TuningTable probe;
+    if (!probe.loadTunText(f.loadFileAsString().toStdString()))
         return false;
     settings_.tunFilePath = f.getFullPathName();
+    settings_.sclFilePath.clear();
+    settings_.kbmFilePath.clear();
+    rebuildCustomTuningTable();
     return true;
 }
 
@@ -1755,7 +2066,7 @@ void OpenAMCZ1Processor::resetMicrotuning() {
     settings_.sclFilePath.clear();
     settings_.kbmFilePath.clear();
     settings_.tunFilePath.clear();
-    tuningTable_.resetTo12Tet(settings_.rt.masterTuneA4Hz, settings_.rt.masterTuneCents);
+    rebuildCustomTuningTable();
 }
 
 int OpenAMCZ1Processor::getNumPrograms() {
@@ -1822,7 +2133,7 @@ void OpenAMCZ1Processor::setStateInformation(const void* data, int sizeInBytes) 
     if (root == nullptr || !root->hasTagName("OpenAMCZ1State"))
         return;
 
-    const auto suppress = lastSession_
+    auto suppress = lastSession_
         ? std::make_optional(lastSession_->suppressMarkingDirty())
         : std::nullopt;
 
@@ -1838,11 +2149,7 @@ void OpenAMCZ1Processor::setStateInformation(const void* data, int sizeInBytes) 
             settings_.rt.lockMasterSection = true;
         }
         keybedVisible_.store(settings_.keyboardVisible, std::memory_order_release);
-        tuningTable_.resetTo12Tet(settings_.rt.masterTuneA4Hz, settings_.rt.masterTuneCents);
-        if (settings_.sclFilePath.isNotEmpty())
-            loadScalaFile(juce::File(settings_.sclFilePath));
-        else if (settings_.tunFilePath.isNotEmpty())
-            loadTunFile(juce::File(settings_.tunFilePath));
+        rebuildCustomTuningTable();
     }
 
     const juce::String savedRom = root->getStringAttribute("romPath");
@@ -1883,6 +2190,12 @@ void OpenAMCZ1Processor::setStateInformation(const void* data, int sizeInBytes) 
     pushRtSettings();
     updateReportedLatency();
     hwToneSyncPending_.store(true, std::memory_order_release);
+    const cz1::Cz1Patch restoredPatch = readCurrentPatchFromApvts();
+    standalone_.setPatch(restoredPatch);
+    publishSnapshotRt(false, restoredPatch, 0.0f);
+    suppress.reset();
+    if (lastSession_)
+        lastSession_->onExternalStateRestored();
 }
 
 juce::AudioProcessorEditor* OpenAMCZ1Processor::createEditor() {

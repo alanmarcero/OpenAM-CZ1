@@ -125,6 +125,8 @@ public:
     bool importSysexOrCartFile(const juce::File& file, juce::String& outMessage);
     bool exportCurrentPatchSysex(const juce::File& file, bool cz1Extended = true) const;
     bool exportCurrentBankSysex(const juce::File& file, bool cz1Extended = true) const;
+    bool exportBankByIdSysex(const juce::String& bankId, const juce::File& file, bool cz1Extended = true) const;
+    bool exportUserBanksZip(const juce::File& zipFile) const;
     void selectBankPatch(const juce::String& bankId, int slotIdx);
     void selectCurrentBankSlot(int slot0to63);
     void stepPatch(int delta);
@@ -134,12 +136,18 @@ public:
     void copyLine1EnvelopesToLine2();
     void resetEnvelope(int envIdx);
 
-    // User Bank CRUD for PatchBrowserComponent
+    // User Bank & Patch CRUD for PatchBrowserComponent
     void createUserBank(const juce::String& bankName);
     void renameUserBank(const juce::String& bankId, const juce::String& newName);
     void duplicateUserBank(const juce::String& bankId);
     void deleteUserBank(const juce::String& bankId);
-    void savePatchToUserBank(const juce::String& name, const juce::String& category, bool saveAsNew);
+    void savePatchToUserBank(const juce::String& name,
+                             const juce::String& category,
+                             bool saveAsNew,
+                             const juce::String& preferredBankId = {});
+    void renameUserPatch(const juce::String& bankId, int slotIndex, const juce::String& newName);
+    void duplicateUserPatch(const juce::String& bankId, int slotIndex);
+    void deleteUserPatch(const juce::String& bankId, int slotIndex);
     void copyPatchToClipboard();
     void pastePatchFromClipboard();
     void rescanUserBanks();
@@ -285,6 +293,8 @@ private:
     juce::MemoryBlock capturePatchBlock() const;
     void applyPatchBlock(const juce::MemoryBlock& mb);
     void pushRtSettings() noexcept;
+    void rebuildCustomTuningTable();
+    void clearActiveNoteMapRt() noexcept;
     void updateReportedLatency();
 
     StoredBank* findBankMut(const juce::String& id) noexcept;
@@ -315,12 +325,18 @@ private:
     juce::MidiBuffer deferredMidi_;
     std::vector<uint8_t> hwMidiOutScratch_;
 
+    static constexpr int kScratchFrames = 512;
+
     suite::SpscRing<UiCmd, 256> uiQueue_;
     suite::TripleBuffer<UiSnapshot> snapshotBuf_;
     suite::TripleBuffer<suite::RtSettings> rtSettingsBuf_;
+    suite::TripleBuffer<std::array<double, 128>> rtTuningHzBuf_;
+    std::atomic<bool> hasCustomTuning_{false};
 
-    std::vector<float> scratchL_;
-    std::vector<float> scratchR_;
+    std::array<float, kScratchFrames> scratchL_{};
+    std::array<float, kScratchFrames> scratchR_{};
+    std::array<double, 128> rtMtsHz_{};
+    std::array<std::array<int8_t, 128>, 16> rtActiveNoteMap_{};
     std::array<float, 256> scopeRingL_{};
     std::array<float, 256> scopeRingR_{};
     size_t scopeWritePos_ = 0;

@@ -16,6 +16,7 @@
 namespace cz1_plugin {
 
 class OpenAMCZ1Editor final : public juce::AudioProcessorEditor,
+                              public juce::FileDragAndDropTarget,
                               private juce::Timer {
 public:
     static constexpr int kBaseWidth       = 1200;
@@ -29,8 +30,14 @@ public:
     void syncUiNow();
 
     void paint(juce::Graphics& g) override;
+    void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress& key) override;
+
+    bool isInterestedInFileDrag(const juce::StringArray& files) override;
+    void fileDragEnter(const juce::StringArray& files, int x, int y) override;
+    void fileDragExit(const juce::StringArray& files) override;
+    void filesDropped(const juce::StringArray& files, int x, int y) override;
 
 private:
     void timerCallback() override;
@@ -45,6 +52,8 @@ private:
     void browseForRomOrCart();
     void browseImportSysex();
     void browseExportSysex();
+    void browseExportBankById(const juce::String& bankId);
+    void browseExportZipPack();
     void browseBackupNvram();
     void browseRestoreNvram();
 
@@ -67,6 +76,7 @@ private:
     juce::String hoveredParamId_;
     juce::String hoveredDesc_;
     int auditionHeldNote_ = -1;
+    bool dragOver_ = false;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenAMCZ1Editor)
 };

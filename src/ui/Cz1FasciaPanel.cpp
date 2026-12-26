@@ -325,13 +325,19 @@ void Cz1FasciaPanel::syncFromProcessor(const cz1_plugin::UiSnapshot& snap) {
     modeHwRomBtn_.setLedActive(em == cz1_plugin::EngineMode::HardwareRom, false);
     modeRc10Btn_.setLedActive(em == cz1_plugin::EngineMode::CartRc10, false);
     modeRc30Btn_.setLedActive(em == cz1_plugin::EngineMode::CartRc30, false);
+    modeHwRomBtn_.setAvailable(snap.systemRomsLoaded);
+    modeRc10Btn_.setAvailable(snap.rc10Loaded);
+    modeRc30Btn_.setAvailable(snap.rc30Loaded);
 
     const juce::String curBank = proc_.currentBankId();
     static constexpr const char* kMemIds[5] = {
         "cz1_alan_m_a", "cz1_studio_classics", "cz1_factory_rom", "cz1_cart_rc10", "cz1_cart_rc30"
     };
-    for (int i = 0; i < 5; ++i)
+    const bool memAvail[5] = { true, true, snap.systemRomsLoaded, snap.rc10Loaded, snap.rc30Loaded };
+    for (int i = 0; i < 5; ++i) {
+        memBtns_[static_cast<size_t>(i)]->setAvailable(memAvail[i]);
         memBtns_[static_cast<size_t>(i)]->setLedActive(curBank == kMemIds[i], true);
+    }
 
     const int slot = std::clamp(snap.activeBankSlot0to63, 0, 63);
     activeBankGroup_ = (slot >> 3) & 7;

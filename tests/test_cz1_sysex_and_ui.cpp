@@ -233,6 +233,79 @@ int main() {
             CHECK(overlaps == 0);
             CHECK(missingTips == 0);
         }
+
+        // Parameter formatting/parsing round-trip, Scale Lock mid-hold change, Mono bus & processBlockBypassed
+        {
+            for (auto* rawP : proc->getParameters()) {
+                auto* rp = dynamic_cast<juce::RangedAudioParameter*>(rawP);
+                if (rp == nullptr)
+                    continue;
+                for (float n : {0.0f, 0.5f, 1.0f}) {
+                    const juce::String txt = rp->getText(n, 64);
+                    CHECK(txt.isNotEmpty() && !txt.contains("-0.0"));
+                    const float parsed = rp->getValueForText(txt);
+                    CHECK(std::isfinite(parsed) && parsed >= -0.001f && parsed <= 1.001f);
+                }
+            }
+
+            proc->triggerPanic();
+            auto s = proc->extendedSettings();
+            s.rt.scaleLockRoot = 0;
+            s.rt.scaleLockType = static_cast<int>(suite::ScaleLockType::Major);
+            proc->applyExtendedSettings(s);
+
+            juce::AudioBuffer<float> sb(2, 256);
+            juce::MidiBuffer m;
+            m.addEvent(juce::MidiMessage::noteOn(1, 61, uint8_t(110)), 0);
+            proc->processBlock(sb, m);
+            CHECK(bufferRms(sb) > 0.005);
+
+            s.rt.scaleLockRoot = 4;
+            s.rt.scaleLockType = static_cast<int>(suite::ScaleLockType::MinorPentatonic);
+            proc->applyExtendedSettings(s);
+
+            m.clear();
+            m.addEvent(juce::MidiMessage::noteOff(1, 61), 0);
+            proc->processBlock(sb, m);
+            CHECK(proc->readUiSnapshot().heldNotesLo == 0u && proc->readUiSnapshot().heldNotesHi == 0u);
+
+            juce::AudioBuffer<float> monoBuf(1, 1024);
+            m.clear();
+            m.addEvent(juce::MidiMessage::noteOn(1, 60, uint8_t(112)), 600);
+            proc->processBlock(monoBuf, m);
+            CHECK(bufferRms(monoBuf) > 0.002);
+
+            m.clear();
+            monoBuf.clear();
+            proc->processBlockBypassed(monoBuf, m);
+            CHECK(monoBuf.getMagnitude(0, 1024) == 0.0f && proc->readUiSnapshot().heldNotesLo == 0u);
+
+            // Patch & Bank Management CRUD + Copy/Paste + Zip Pack Export
+            proc->createUserBank("CZ1 PD Vault");
+            const auto createdBankId = proc->currentBankId();
+            CHECK(createdBankId != "cz1_alan_m_a");
+            proc->savePatchToUserBank("PD RESO STACK", "Lead", true, createdBankId);
+            CHECK(proc->currentPatchName() == "PD RESO STACK");
+            const int savedSlot = proc->currentPatchIndex();
+            proc->renameUserPatch(createdBankId, savedSlot, "PD RESO V2");
+            CHECK(proc->currentPatchName() == "PD RESO V2");
+
+            proc->rescanUserBanks();
+            proc->selectBankPatch(createdBankId, savedSlot);
+            CHECK(proc->currentPatchName() == "PD RESO V2");
+
+            proc->copyPatchToClipboard();
+            proc->loadInitPatch();
+            proc->pastePatchFromClipboard();
+            CHECK(proc->currentPatchName() == "PD RESO V2");
+
+            proc->duplicateUserPatch(createdBankId, savedSlot);
+            proc->duplicateUserBank(createdBankId);
+            const auto zipOut = tmpDir.getChildFile("cz1_pack.zip");
+            CHECK(proc->exportUserBanksZip(zipOut) && zipOut.existsAsFile() && zipOut.getSize() > 256);
+            proc->renameUserBank(createdBankId, "CZ1 Vault V2");
+            proc->deleteUserBank(proc->currentBankId());
+        }
     }
 
     tmpDir.deleteRecursively();

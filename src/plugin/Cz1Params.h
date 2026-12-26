@@ -70,6 +70,32 @@ namespace ParamIds {
     }
 } // namespace ParamIds
 
+inline bool parseCz1BoolText(const juce::String& txt) noexcept {
+    const auto lower = txt.trim().toLowerCase();
+    return lower == "on" || lower == "true" || lower == "yes" || lower == "1" || txt.getFloatValue() >= 0.5f;
+}
+
+inline int parseCz1IntText(const juce::String& txt, int lo, int hi) noexcept {
+    return std::clamp(txt.trim().trimCharactersAtStart("+").getIntValue(), lo, hi);
+}
+
+inline juce::AudioParameterBoolAttributes makeCz1BoolAttrs() {
+    return juce::AudioParameterBoolAttributes()
+        .withStringFromValueFunction([](bool v, int) { return v ? juce::String("ON") : juce::String("OFF"); })
+        .withValueFromStringFunction([](const juce::String& txt) { return parseCz1BoolText(txt); });
+}
+
+inline juce::AudioParameterIntAttributes makeCz1IntAttrs(int lo, int hi, const char* unitSuffix = nullptr) {
+    const juce::String suffix = (unitSuffix != nullptr) ? juce::String(unitSuffix) : juce::String();
+    return juce::AudioParameterIntAttributes()
+        .withStringFromValueFunction([suffix](int v, int) {
+            return suffix.isEmpty() ? juce::String(v) : (juce::String(v) + suffix);
+        })
+        .withValueFromStringFunction([lo, hi](const juce::String& txt) {
+            return parseCz1IntText(txt, lo, hi);
+        });
+}
+
 inline juce::AudioProcessorValueTreeState::ParameterLayout createCz1ParameterLayout() {
     juce::AudioProcessorValueTreeState::ParameterLayout layout;
     const Cz1Patch init = makeInitPatch();
@@ -87,54 +113,65 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createCz1ParameterLay
             juce::StringArray{"-1 Oct", "0 Oct", "+1 Oct"}, init.octave + 1));
 
         g->addChild(std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{ParamIds::kRingMod, 1}, "Ring Mod", init.ringMod));
+            juce::ParameterID{ParamIds::kRingMod, 1}, "Ring Mod", init.ringMod, makeCz1BoolAttrs()));
 
         g->addChild(std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{ParamIds::kNoiseMod, 1}, "Noise Mod", init.noiseMod));
+            juce::ParameterID{ParamIds::kNoiseMod, 1}, "Noise Mod", init.noiseMod, makeCz1BoolAttrs()));
 
         g->addChild(std::make_unique<juce::AudioParameterChoice>(
             juce::ParameterID{ParamIds::kDetuneSign, 1}, "Detune Polarity",
             juce::StringArray{"+ Sharp", "- Flat"}, init.detuneNeg ? 1 : 0));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kDetuneOct, 1}, "Detune Octave", 0, 3, init.detuneOct));
+            juce::ParameterID{ParamIds::kDetuneOct, 1}, "Detune Octave", 0, 3, init.detuneOct,
+            makeCz1IntAttrs(0, 3, " Oct")));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kDetuneNote, 1}, "Detune Semitone", 0, 11, init.detuneNote));
+            juce::ParameterID{ParamIds::kDetuneNote, 1}, "Detune Semitone", 0, 11, init.detuneNote,
+            makeCz1IntAttrs(0, 11, " st")));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kDetuneFine, 1}, "Detune Fine", 0, 60, init.detuneFine));
+            juce::ParameterID{ParamIds::kDetuneFine, 1}, "Detune Fine", 0, 60, init.detuneFine,
+            makeCz1IntAttrs(0, 60)));
 
         g->addChild(std::make_unique<juce::AudioParameterChoice>(
             juce::ParameterID{ParamIds::kVibWave, 1}, "Vibrato Wave",
             juce::StringArray{"Triangle", "Saw Up", "Saw Down", "Square"}, init.vibratoWave));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kVibDelay, 1}, "Vibrato Delay", 0, 99, init.vibratoDelay));
+            juce::ParameterID{ParamIds::kVibDelay, 1}, "Vibrato Delay", 0, 99, init.vibratoDelay,
+            makeCz1IntAttrs(0, 99)));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kVibRate, 1}, "Vibrato Rate", 0, 99, init.vibratoRate));
+            juce::ParameterID{ParamIds::kVibRate, 1}, "Vibrato Rate", 0, 99, init.vibratoRate,
+            makeCz1IntAttrs(0, 99)));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kVibDepth, 1}, "Vibrato Depth", 0, 99, init.vibratoDepth));
+            juce::ParameterID{ParamIds::kVibDepth, 1}, "Vibrato Depth", 0, 99, init.vibratoDepth,
+            makeCz1IntAttrs(0, 99)));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kBendRange, 1}, "Bend Range", 0, 12, init.bendRange));
+            juce::ParameterID{ParamIds::kBendRange, 1}, "Bend Range", 0, 12, init.bendRange,
+            makeCz1IntAttrs(0, 12, " st")));
 
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::kGlideTime, 1}, "Portamento Time", 0, 99, init.glideTime));
+            juce::ParameterID{ParamIds::kGlideTime, 1}, "Portamento Time", 0, 99, init.glideTime,
+            makeCz1IntAttrs(0, 99)));
 
         g->addChild(std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{ParamIds::kSoloMode, 1}, "Solo Mode", init.soloMode));
+            juce::ParameterID{ParamIds::kSoloMode, 1}, "Solo Mode", init.soloMode, makeCz1BoolAttrs()));
 
         g->addChild(std::make_unique<juce::AudioParameterBool>(
-            juce::ParameterID{ParamIds::kChorusOn, 1}, "Stereo Chorus", init.chorusOn));
+            juce::ParameterID{ParamIds::kChorusOn, 1}, "Stereo Chorus", init.chorusOn, makeCz1BoolAttrs()));
 
         g->addChild(std::make_unique<juce::AudioParameterFloat>(
             juce::ParameterID{ParamIds::kChorusDepth, 1}, "Chorus Depth",
             juce::NormalisableRange<float>(0.0f, 100.0f, 0.5f), init.chorusDepth * 100.0f,
-            juce::AudioParameterFloatAttributes().withStringFromValueFunction(
-                [](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; })));
+            juce::AudioParameterFloatAttributes()
+                .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; })
+                .withValueFromStringFunction([](const juce::String& txt) {
+                    return std::clamp(txt.trim().trimCharactersAtEnd("% ").getFloatValue(), 0.0f, 100.0f);
+                })));
 
         layout.add(std::move(g));
     }
@@ -160,17 +197,23 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createCz1ParameterLay
         g->addChild(std::make_unique<juce::AudioParameterChoice>(
             juce::ParameterID{ParamIds::lineParam(ln, "wave2"), 1}, pfx + "Wave 2", wave2Choices, il.wave2));
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::lineParam(ln, "level"), 1}, pfx + "Level", 0, 15, il.lineLevel));
+            juce::ParameterID{ParamIds::lineParam(ln, "level"), 1}, pfx + "Level", 0, 15, il.lineLevel,
+            makeCz1IntAttrs(0, 15)));
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::lineParam(ln, "dcw_kf"), 1}, pfx + "DCW Key Follow", 0, 9, il.dcwKeyFollow));
+            juce::ParameterID{ParamIds::lineParam(ln, "dcw_kf"), 1}, pfx + "DCW Key Follow", 0, 9, il.dcwKeyFollow,
+            makeCz1IntAttrs(0, 9)));
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::lineParam(ln, "dca_kf"), 1}, pfx + "DCA Key Follow", 0, 9, il.dcaKeyFollow));
+            juce::ParameterID{ParamIds::lineParam(ln, "dca_kf"), 1}, pfx + "DCA Key Follow", 0, 9, il.dcaKeyFollow,
+            makeCz1IntAttrs(0, 9)));
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::lineParam(ln, "dca_vel"), 1}, pfx + "DCA Velocity", 0, 15, il.dcaVelocity));
+            juce::ParameterID{ParamIds::lineParam(ln, "dca_vel"), 1}, pfx + "DCA Velocity", 0, 15, il.dcaVelocity,
+            makeCz1IntAttrs(0, 15)));
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::lineParam(ln, "dcw_vel"), 1}, pfx + "DCW Velocity", 0, 15, il.dcwVelocity));
+            juce::ParameterID{ParamIds::lineParam(ln, "dcw_vel"), 1}, pfx + "DCW Velocity", 0, 15, il.dcwVelocity,
+            makeCz1IntAttrs(0, 15)));
         g->addChild(std::make_unique<juce::AudioParameterInt>(
-            juce::ParameterID{ParamIds::lineParam(ln, "dco_vel"), 1}, pfx + "DCO Pitch Velocity", 0, 15, il.dcoVelocity));
+            juce::ParameterID{ParamIds::lineParam(ln, "dco_vel"), 1}, pfx + "DCO Pitch Velocity", 0, 15, il.dcoVelocity,
+            makeCz1IntAttrs(0, 15)));
 
         layout.add(std::move(g));
     }
@@ -193,12 +236,14 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createCz1ParameterLay
         for (int s = 0; s < 8; ++s) {
             g->addChild(std::make_unique<juce::AudioParameterInt>(
                 juce::ParameterID{ParamIds::envRateId(e, s), 1},
-                disp + " Rate " + juce::String(s + 1), 0, 99, ie.rate[static_cast<size_t>(s)]));
+                disp + " Rate " + juce::String(s + 1), 0, 99, ie.rate[static_cast<size_t>(s)],
+                makeCz1IntAttrs(0, 99)));
         }
         for (int s = 0; s < 8; ++s) {
             g->addChild(std::make_unique<juce::AudioParameterInt>(
                 juce::ParameterID{ParamIds::envLevelId(e, s), 1},
-                disp + " Level " + juce::String(s + 1), 0, 99, ie.level[static_cast<size_t>(s)]));
+                disp + " Level " + juce::String(s + 1), 0, 99, ie.level[static_cast<size_t>(s)],
+                makeCz1IntAttrs(0, 99)));
         }
         g->addChild(std::make_unique<juce::AudioParameterChoice>(
             juce::ParameterID{ParamIds::envSusId(e), 1},
