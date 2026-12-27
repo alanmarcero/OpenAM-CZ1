@@ -23,7 +23,7 @@ private:
     float dcw1_ = 0.75f;
     float dcw2_ = 0.70f;
     int activeVoices_ = 0;
-    std::array<float, 8> voiceLevels_{};
+    std::array<float, cz1::Cz1StandaloneEngine::kMaxVoices> voiceLevels_{};
     std::array<float, 256> scopeL_{};
     std::array<float, 256> scopeR_{};
 };

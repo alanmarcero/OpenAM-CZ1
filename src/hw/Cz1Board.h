@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace cz1 {
@@ -69,7 +70,8 @@ public:
     Cz1Board();
 
     void prepare(double hostSampleRate) noexcept;
-    bool loadRoms(const Cz1RomSet& roms, bool coldBootInitialize = true);
+    bool loadRoms(const Cz1RomSet& roms, bool coldBootInitialize = true,
+                  const uint8_t* preformattedNvram = nullptr, size_t preformattedNvramLen = 0);
     bool isReady() const noexcept { return romsLoaded_; }
 
     void reset(bool runSystemInitialize = true);
@@ -98,6 +100,7 @@ public:
     // External MIDI DIN input (31,250 baud UART stream, supports Note, CC, PC, AT, PB, and SysEx!)
     void pushMidiBytes(const uint8_t* bytes, size_t len) noexcept;
     void popMidiOutBytes(std::vector<uint8_t>& out) noexcept;
+    void discardMidiOutBytes() noexcept { midiTxBuf_.clear(); }
 
     // Direct NVRAM / Edit-Buffer Tone synchronization
     RawCz1Tone readActiveEditTone() const noexcept;
@@ -117,6 +120,9 @@ public:
     int activeBankLed() const noexcept { return activeBankLed_; }
     int activeToneLed() const noexcept { return activeToneLed_; }
     bool isChorusActive() const noexcept { return (stereoReg_ & 0x04u) == 0; }
+    bool hasPendingInput() const noexcept { return (midiRxTail_ != midiRxHead_) || (keyTail_ != keyHead_) || (keyPhase_ != 0); }
+    bool hasActiveAudio() const noexcept;
+    int activeVoiceCount() const noexcept;
     std::array<float, 8> voiceLevels() const noexcept;
 
 private:
@@ -207,6 +213,82 @@ private:
     float curr40kL_ = 0.0f, curr40kR_ = 0.0f;
     float dcInL_ = 0.0f, dcOutL_ = 0.0f;
     float dcInR_ = 0.0f, dcOutR_ = 0.0f;
+};
+
+// 3x stacked CZ-1 hardware boards (3 x 8 = 24 dual-line voices / 48 oscillators).
+// Board 0 owns the primary LCD, front-panel buttons, NVRAM backup, and MIDI out;
+// Boards 1..2 mirror ROMs/cartridge/patches/controllers and step only on demand.
+class Cz1BoardRack {
+public:
+    static constexpr int kNumBoards      = 3;
+    static constexpr int kVoicesPerBoard = 8;
+    static constexpr int kMaxVoices      = kNumBoards * kVoicesPerBoard;
+
+    Cz1BoardRack();
+
+    void prepare(double hostSampleRate) noexcept;
+    bool loadRoms(const Cz1RomSet& roms, bool coldBootInitialize = true);
+    bool isReady() const noexcept { return boards_[0]->isReady(); }
+
+    void selectCartridge(CartridgeSlot slot, const uint8_t* custom16k = nullptr);
+    void setSoloMode(bool solo) noexcept;
+    void setPolyLimit(int maxVoices) noexcept;
+
+    void renderFrames(float* outL, float* outR, int numFrames) noexcept;
+    void stepNativeSamples(int numNativeSamples) noexcept;
+
+    void setButton(Cz1Button btn, bool pressed) noexcept { boards_[0]->setButton(btn, pressed); }
+    void keyOn(uint8_t midiNote, uint8_t velocity) noexcept;
+    void keyOff(uint8_t midiNote) noexcept;
+    void setPitchBend14(int value14) noexcept;
+    void setModWheel7(int value7) noexcept;
+    void setAftertouch7(int value7) noexcept;
+    void setSustainPedal(bool down) noexcept;
+    void allNotesOff() noexcept;
+    void allSoundOff() noexcept;
+
+    void pushMidiBytes(const uint8_t* bytes, size_t len) noexcept;
+    void popMidiOutBytes(std::vector<uint8_t>& out) noexcept;
+
+    void writeInternalRamTone(int slot0to63, const RawCz1Tone& tone) noexcept;
+    void applyToneViaSysex(const RawCz1Tone& tone) noexcept;
+    std::vector<uint8_t> saveNvram() const { return boards_[0]->saveNvram(); }
+    bool loadNvram(const uint8_t* data, size_t len) noexcept;
+
+    const Hd44780Lcd& lcd() const noexcept { return boards_[0]->lcd(); }
+    bool isSecondaryBoardAwake(int idx) const noexcept;
+    std::array<float, kMaxVoices> voiceLevels() const noexcept;
+
+private:
+    static constexpr int kMixChunkFrames = 512;
+
+    void wakeSecondaryBoards(int graceFrames) noexcept;
+    void decayPendingKeyOns(int boardIdx, int numFrames) noexcept;
+    void updateSecondaryBoardSleep(int boardIdx, int numFrames) noexcept;
+
+    std::array<std::unique_ptr<Cz1Board>, kNumBoards> boards_;
+    double hostSampleRate_ = 48000.0;
+    int syncGraceFrames_    = 3840;
+    int releaseGraceFrames_ = 12000;
+    int chorusTailFrames_   = 2400;
+    int pendingKeyOnFrames_ = 960;
+    bool soloMode_ = false;
+    int polyLimit_ = kMaxVoices;
+    bool sustainDown_ = false;
+    int rrCursor_ = 0;
+
+    std::array<int8_t, 128> noteOwner_{};
+    std::array<uint64_t, 128> noteAge_{};
+    uint64_t noteSeq_ = 0;
+
+    std::array<int, kNumBoards> heldCount_{};
+    std::array<int, kNumBoards> pendingKeyOns_{};
+    std::array<int, kNumBoards> pendingDecayFrames_{};
+    std::array<int, kNumBoards> tailFrames_{};
+    std::array<bool, kNumBoards> sustainedBoard_{};
+
+    std::array<float, kMixChunkFrames> mixL_{};
+    std::array<float, kMixChunkFrames> mixR_{};
 };
 
 } // namespace cz1

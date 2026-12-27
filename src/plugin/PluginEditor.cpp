@@ -110,10 +110,10 @@ OpenAMCZ1Editor::OpenAMCZ1Editor(OpenAMCZ1Processor& processor)
                                  } }),
       bottomDeck_(processor) {
     setTitle("OpenAM-CZ1 Synthesizer");
-    setDescription("OpenAM-CZ1 16-Oscillator Phase Distortion Synthesizer");
+    setDescription("OpenAM-CZ1 24-Voice Phase Distortion Synthesizer");
     setWantsKeyboardFocus(true);
     rootCanvas_.setTitle("OpenAM-CZ1 Main Surface");
-    rootCanvas_.setDescription("OpenAM-CZ1 16-Oscillator Phase Distortion Synthesizer");
+    rootCanvas_.setDescription("OpenAM-CZ1 24-Voice Phase Distortion Synthesizer");
     addAndMakeVisible(rootCanvas_);
 
     rootCanvas_.addAndMakeVisible(toolbar_);
@@ -585,6 +585,7 @@ void OpenAMCZ1Editor::openSettingsDialog() {
     caps.showVoicePriority = false;
     caps.showAuthenticDac = false;
     caps.showLimiterCeiling = true;
+    caps.maxPolyphony = cz1::Cz1StandaloneEngine::kMaxVoices;
 
     settingsDrawer_ = std::make_unique<suite::ExtendedSettingsDialog>(
         proc_.extendedSettings(), &proc_.midiCc(), &proc_.mtsClient(), hwInfo, std::move(cb), "OpenAM-CZ1", caps);

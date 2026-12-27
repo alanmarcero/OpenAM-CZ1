@@ -59,9 +59,9 @@ private:
 
     // Engine / Cartridge Mode Pill
     Cz1ChicletButton modeStandaloneBtn_{"STANDALONE PD", Cz1ChicletButton::Style::DarkPill,
-                                        "Zero-ROM 16-Oscillator Phase Distortion Engine (works out of the box)"};
+                                        "Zero-ROM 24-Voice (48-Oscillator) Phase Distortion Engine (works out of the box)"};
     Cz1ChicletButton modeHwRomBtn_{"HW uPD7810 ROM", Cz1ChicletButton::Style::DarkPill,
-                                   "Cycle-accurate dual uPD7810 CPU + dual uPD933 ASIC hardware ROM mode"};
+                                   "Cycle-accurate 3x stacked dual-uPD7810 + dual-uPD933 hardware ROM mode (24 voices)"};
     Cz1ChicletButton modeRc10Btn_{"CART RC-10", Cz1ChicletButton::Style::DarkPill,
                                   "Activate RC-10 64-tone hardware ROM cartridge"};
     Cz1ChicletButton modeRc30Btn_{"CART RC-30", Cz1ChicletButton::Style::DarkPill,

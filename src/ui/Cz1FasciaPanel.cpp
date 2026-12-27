@@ -403,12 +403,12 @@ void Cz1FasciaPanel::paint(juce::Graphics& g) {
 
     g.setColour(Palette::kInkLabel);
     g.setFont(Cz1Fonts::instance().labelSemi(10.0f));
-    g.drawText("16-OSCILLATOR PHASE DISTORTION SYNTHESIZER",
+    g.drawText("24-VOICE / 48-OSC PHASE DISTORTION SYNTHESIZER",
                juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 58.5f, emblem.getWidth() - 24.0f, 13.5f),
                juce::Justification::centredLeft, false);
     g.setColour(Palette::kTurquoise.brighter(0.2f));
     g.setFont(Cz1Fonts::instance().condensedBold(8.8f));
-    g.drawText("VELOCITY & AFTERTOUCH  |  8-STAGE ENVELOPES  |  DUAL uPD933 PD",
+    g.drawText("VELOCITY & AFTERTOUCH  |  8-STAGE ENVELOPES  |  6x uPD933 PD",
                juce::Rectangle<float>(emblem.getX() + 12.0f, emblem.getY() + 72.0f, emblem.getWidth() - 24.0f, 11.5f),
                juce::Justification::centredLeft, false);
 

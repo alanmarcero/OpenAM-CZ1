@@ -45,7 +45,7 @@ OpenAMCZ1Processor::OpenAMCZ1Processor(const ProcessorOptions& opts)
       apvts_(*this, nullptr, "OpenAMCZ1Parameters", cz1::createCz1ParameterLayout()),
       midiCc_(apvts_),
       patchManager_(kPluginFolderName),
-      board_(std::make_unique<cz1::Cz1Board>()) {
+      board_(std::make_unique<cz1::Cz1BoardRack>()) {
     bindParamRefs();
     unisonRefs_.bind(apvts_);
 
@@ -784,9 +784,13 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         standalone_.setNoteFrequencyTable(nullptr, true);
     }
 
+    const int effectivePoly = (rtSet.polyphonyLimit > 0)
+        ? std::clamp(rtSet.polyphonyLimit, 1, cz1::Cz1StandaloneEngine::kMaxVoices)
+        : cz1::Cz1StandaloneEngine::kMaxVoices;
+
     standalone_.setA4Hz(static_cast<float>(rtSet.masterTuneA4Hz));
     standalone_.setMasterTuneCents(static_cast<float>(rtSet.masterTuneCents));
-    standalone_.setPolyLimit(rtSet.polyphonyLimit > 0 ? rtSet.polyphonyLimit : cz1::Cz1StandaloneEngine::kMaxVoices);
+    standalone_.setPolyLimit(effectivePoly);
     standalone_.setVoiceSpread(rtSet.voiceSpread);
     standalone_.setVintageDrift(rtSet.vintageDrift);
     standalone_.setBendRangeOverride(rtSet.pitchBendRangeOverride > 0 ? rtSet.pitchBendRangeOverride : -1);
@@ -798,6 +802,10 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
                          && boardLock.owns_lock()
                          && board_ != nullptr
                          && board_->isReady();
+    if (useHwBoard) {
+        board_->setSoloMode(livePatch.soloMode);
+        board_->setPolyLimit(effectivePoly);
+    }
 
     if (reqMode != EngineMode::StandalonePd && !boardLock.owns_lock()) {
         for (const auto meta : midiMessages)
@@ -2015,12 +2023,12 @@ suite::HardwareRomInfo OpenAMCZ1Processor::buildHardwareRomInfo(
             info.crc32Hex = "Main:" + juce::String(cz1::formatHex32(romSet_.mainInfo.crc32))
                           + " Sub:" + juce::String(cz1::formatHex32(romSet_.subInfo.crc32));
             info.sha256 = juce::String(romSet_.mainInfo.sha256).substring(0, 24) + "...";
-            info.dspTelemetry = "2x uPD7810 @ 15 MHz + 2x uPD933 @ 4.48 MHz (40 kHz PD)";
+            info.dspTelemetry = "3x stacked (2x uPD7810 @ 15 MHz + 2x uPD933 @ 4.48 MHz) — 24-Voice / 48-Osc PD";
         } else {
-            info.firmwareRevision = "Zero-ROM Standalone 16-Oscillator PD Mode";
+            info.firmwareRevision = "Zero-ROM Standalone 24-Voice (48-Osc) PD Mode";
             info.crc32Hex = "-";
             info.sha256 = "-";
-            info.dspTelemetry = "2x uPD933 ASIC Phase Distortion Core @ 40 kHz";
+            info.dspTelemetry = "6x uPD933 ASIC Phase Distortion Core @ 40 kHz (24-Voice / 48-Osc)";
         }
     }
     info.onBrowseRom    = std::move(onBrowse);

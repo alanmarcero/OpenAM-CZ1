@@ -11,14 +11,16 @@
 
 namespace cz1 {
 
-// Complete zero-ROM 16-Oscillator (8 Dual-Line Voice) Phase Distortion Synthesizer Engine.
-// Drives two cycle/sample-accurate Upd933 ASIC instances directly at 40 kHz with all 6x 8-stage
+// Complete zero-ROM 48-Oscillator (24 Dual-Line Voice) Phase Distortion Synthesizer Engine.
+// Drives six cycle/sample-accurate Upd933 ASIC instances directly at 40 kHz with all 6x 8-stage
 // Rate/Level/Sustain/End envelopes, Key Follow, CZ-1 Velocity sensitivity, Ring & Noise Mod,
 // Bipolar Detune, 4-wave Vibrato + Delay, Pitch Bend, Mod Wheel, Aftertouch, Solo/Glide, and
 // 3-Phase Dual-Rate Stereo BBD Chorus.
 class Cz1StandaloneEngine {
 public:
-    static constexpr int kMaxVoices = 8;
+    static constexpr int kNumAsics      = 6;
+    static constexpr int kVoicesPerAsic = 4;
+    static constexpr int kMaxVoices     = kNumAsics * kVoicesPerAsic;
 
     struct LiveTelemetry {
         int activeVoices = 0;
@@ -117,7 +119,8 @@ private:
     std::function<double(int)> customNoteToHz_;
 
     Cz1Patch patch_;
-    std::array<Upd933, 2> asic_;
+    std::array<Upd933, kNumAsics> asic_;
+    uint8_t activeChipMask_ = 0u;
     Cz1Chorus chorus_;
 
     std::array<PolyVoice, kMaxVoices> voices_{};

@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.0.1
+
+- Expanded polyphony from `8` to `24` dual-line voices (`48` oscillators) across both engines:
+  - **Standalone PD Engine**: Scaled from `2` to `6` sample-accurate `uPD933` ASIC cores (`24` voices) with unchanged single-voice loudness, stereo chip spread, and idle-chip gating.
+  - **Hardware ROM Mode**: Stacked `3` `Cz1Board` instances (`3 x 8 = 24` voices) with mirrored ROM/cartridge/patch/SysEx/controller state, note-ownership routing, Solo mode pinned to Board 0, and demand-gated secondary boards that sleep when silent.
+- Updated Extended Settings polyphony limit (max/default `24`) and expanded the Phase Distortion Scope meter to a 3x8 `24 VOX` polyphonic activity display.
+- Fixed Windows CI packaging and `pluginval` steps to target `Release\VST3\OpenAM-CZ1.vst3` explicitly, assert non-empty VST3 and Standalone binaries, and fail on non-zero `pluginval` exit codes.
+
 ## v1.0.0
 
 - Initial release of **OpenAM-CZ1** (VST3, AU, CLAP, and Standalone).

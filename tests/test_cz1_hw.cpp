@@ -176,6 +176,69 @@ int main() {
         std::cout << "[INFO] Verified all 64/64 Alan M Bank A patches live via UART cmd=0x21 SysEx on real uPD7810 + 2x uPD933!\n";
     }
 
-    std::cout << "[PASS] test_cz1_hw passed full dual-uPD7810 + dual-uPD933 boot, LCD, RC-10/RC-30, and 64-patch SysEx verification!\n";
+    // 6. Verify 3-board stacked Cz1BoardRack (24 voices, demand-gated secondary boards, solo routing, unity 1-voice gain)
+    {
+        Cz1BoardRack rack;
+        rack.prepare(48000.0);
+        CHECK(rack.loadRoms(roms, true));
+        CHECK(rack.isReady());
+        CHECK(!rack.isSecondaryBoardAwake(1));
+        CHECK(!rack.isSecondaryBoardAwake(2));
+
+        // 1 voice stays strictly on Board 0 with Boards 1 & 2 asleep
+        rack.keyOn(60, 118);
+        std::vector<float> singleL(8000, 0.0f), singleR(8000, 0.0f);
+        rack.renderFrames(singleL.data(), singleR.data(), 8000);
+        const double rackSingleRms = stereoRms(singleL, singleR);
+        CHECK(rackSingleRms > 0.005);
+        CHECK(!rack.isSecondaryBoardAwake(1));
+        CHECK(!rack.isSecondaryBoardAwake(2));
+
+        rack.keyOff(60);
+        rack.allSoundOff();
+        rack.stepNativeSamples(2000);
+
+        // 20 simultaneous notes span all 3 hardware boards cleanly
+        for (int i = 0; i < 20; ++i)
+            rack.keyOn(static_cast<uint8_t>(48 + i), 112);
+        std::vector<float> polyL(12000, 0.0f), polyR(12000, 0.0f);
+        rack.renderFrames(polyL.data(), polyR.data(), 12000);
+        for (size_t i = 0; i < polyL.size(); ++i) {
+            CHECK(std::isfinite(polyL[i]));
+            CHECK(std::isfinite(polyR[i]));
+        }
+        CHECK(stereoRms(polyL, polyR) > rackSingleRms);
+        CHECK(rack.isSecondaryBoardAwake(1));
+        CHECK(rack.isSecondaryBoardAwake(2));
+
+        const auto lv = rack.voiceLevels();
+        int b0Active = 0, b1Active = 0, b2Active = 0;
+        for (int v = 0; v < 8; ++v) {
+            if (lv[static_cast<size_t>(v)] > 0.005f) ++b0Active;
+            if (lv[static_cast<size_t>(8 + v)] > 0.005f) ++b1Active;
+            if (lv[static_cast<size_t>(16 + v)] > 0.005f) ++b2Active;
+        }
+        CHECK(b0Active >= 6 && b1Active >= 6 && b2Active >= 3);
+
+        // Release all 20 notes and let release + sleep grace settle back to sleep on Boards 1..2
+        for (int i = 0; i < 20; ++i)
+            rack.keyOff(static_cast<uint8_t>(48 + i));
+        std::vector<float> tailL(4800, 0.0f), tailR(4800, 0.0f);
+        for (int blk = 0; blk < 30; ++blk)
+            rack.renderFrames(tailL.data(), tailR.data(), 4800);
+        CHECK(!rack.isSecondaryBoardAwake(1));
+        CHECK(!rack.isSecondaryBoardAwake(2));
+
+        // Solo mode routes solely to Board 0 even on repeated notes
+        rack.setSoloMode(true);
+        for (int i = 0; i < 10; ++i)
+            rack.keyOn(static_cast<uint8_t>(55 + i), 112);
+        rack.renderFrames(tailL.data(), tailR.data(), 4800);
+        CHECK(!rack.isSecondaryBoardAwake(1));
+        CHECK(!rack.isSecondaryBoardAwake(2));
+        std::cout << "[INFO] Verified 3-board Cz1BoardRack 24-voice polyphony, sleep gating, and solo routing!\n";
+    }
+
+    std::cout << "[PASS] test_cz1_hw passed full dual-uPD7810 + dual-uPD933 boot, LCD, RC-10/RC-30, 3-board 24-voice rack, and 64-patch SysEx verification!\n";
     return 0;
 }

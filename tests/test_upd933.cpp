@@ -180,6 +180,53 @@ int main() {
         CHECK(loudRms > softRms * 1.8);
     }
 
-    std::cout << "[PASS] test_upd933 verified all 8 PD waves, Resonance I/II/III, Ring/Noise Mod, 44.1-192 kHz, and all 64 Alan M Bank A patches!\n";
+    // 4. 24-voice polyphony (6x Upd933 = 48 oscillators) without voice stealing & intact 1-voice loudness
+    {
+        static_assert(Cz1StandaloneEngine::kMaxVoices == 24);
+        Cz1StandaloneEngine eng;
+        eng.prepare(48000.0);
+        Cz1Patch p = makeInitPatch();
+        p.lineSelect = 3; // Dual-line (2 oscillators per voice -> 48 oscillators across 24 voices)
+        p.line1.dcaEnv.rate[0] = 99;
+        p.line1.dcaEnv.level[0] = 99;
+        p.line1.dcaEnv.sustainStep = 0;
+        p.line1.dcaEnv.rate[1] = 85;
+        p.line1.dcaEnv.level[1] = 0;
+        p.line1.dcaEnv.endStep = 1;
+        p.line2.dcaEnv = p.line1.dcaEnv;
+        eng.setPatch(p);
+
+        std::vector<float> l(4800), r(4800);
+        eng.noteOn(60, 112);
+        eng.renderFrames(l.data(), r.data(), 4800);
+        const double oneVoiceRms = 0.5 * (computeRms(l) + computeRms(r));
+        CHECK(oneVoiceRms > 0.02);
+
+        eng.reset();
+        eng.setPatch(p);
+        for (int i = 0; i < Cz1StandaloneEngine::kMaxVoices; ++i)
+            eng.noteOn(36 + i, 108);
+        eng.renderFrames(l.data(), r.data(), 4800);
+
+        for (size_t i = 0; i < l.size(); ++i) {
+            CHECK(std::isfinite(l[i]));
+            CHECK(std::isfinite(r[i]));
+        }
+        const double polyRms = 0.5 * (computeRms(l) + computeRms(r));
+        CHECK(polyRms > oneVoiceRms);
+
+        const auto tel = eng.telemetry();
+        CHECK(tel.activeVoices == 24);
+        for (int v = 0; v < 24; ++v)
+            CHECK(tel.voiceLevels[static_cast<size_t>(v)] > 0.01f);
+
+        for (int i = 0; i < Cz1StandaloneEngine::kMaxVoices; ++i)
+            eng.noteOff(36 + i);
+        std::vector<float> tailL(24000), tailR(24000);
+        eng.renderFrames(tailL.data(), tailR.data(), 24000);
+        CHECK(eng.telemetry().activeVoices == 0);
+    }
+
+    std::cout << "[PASS] test_upd933 verified all 8 PD waves, Resonance I/II/III, Ring/Noise Mod, 44.1-192 kHz, 24-voice polyphony, and all 64 Alan M Bank A patches!\n";
     return 0;
 }

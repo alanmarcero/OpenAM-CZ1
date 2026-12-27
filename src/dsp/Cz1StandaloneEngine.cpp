@@ -51,17 +51,25 @@ float evalVibratoWave(uint8_t waveKind, double phase01) noexcept {
     }
 }
 
+constexpr std::array<uint32_t, Cz1StandaloneEngine::kNumAsics> kAsicNoiseSeeds = {
+    0x1ACEB00Cu, 0x5EED9331u, 0x3C6EF372u, 0xA54FF53Au, 0x9B05688Cu, 0x5BE0CD19u
+};
+
 float deterministicDrift(int voiceIdx) noexcept {
-    static constexpr float kTrims[8] = { -0.72f, 0.54f, -0.31f, 0.88f, -0.61f, 0.42f, -0.85f, 0.67f };
-    return kTrims[voiceIdx & 7];
+    static constexpr float kTrims[Cz1StandaloneEngine::kMaxVoices] = {
+        -0.72f,  0.54f, -0.31f,  0.88f, -0.61f,  0.42f, -0.85f,  0.67f,
+         0.29f, -0.78f,  0.63f, -0.44f,  0.91f, -0.23f,  0.48f, -0.69f,
+        -0.52f,  0.81f, -0.17f,  0.37f, -0.90f,  0.58f, -0.39f,  0.74f
+    };
+    return kTrims[static_cast<size_t>(voiceIdx) % static_cast<size_t>(Cz1StandaloneEngine::kMaxVoices)];
 }
 
 } // namespace
 
 Cz1StandaloneEngine::Cz1StandaloneEngine()
     : patch_(makeInitPatch()) {
-    asic_[0].setNoiseSeed(0x1ACEB00Cu);
-    asic_[1].setNoiseSeed(0x5EED9331u);
+    for (int chip = 0; chip < kNumAsics; ++chip)
+        asic_[static_cast<size_t>(chip)].setNoiseSeed(kAsicNoiseSeeds[static_cast<size_t>(chip)]);
     prepare(48000.0);
 }
 
@@ -84,10 +92,11 @@ void Cz1StandaloneEngine::prepare(double sampleRate) noexcept {
 }
 
 void Cz1StandaloneEngine::reset() noexcept {
-    asic_[0].reset();
-    asic_[1].reset();
-    asic_[0].setNoiseSeed(0x1ACEB00Cu);
-    asic_[1].setNoiseSeed(0x5EED9331u);
+    for (int chip = 0; chip < kNumAsics; ++chip) {
+        asic_[static_cast<size_t>(chip)].reset();
+        asic_[static_cast<size_t>(chip)].setNoiseSeed(kAsicNoiseSeeds[static_cast<size_t>(chip)]);
+    }
+    activeChipMask_ = 0u;
     chorus_.reset();
 
     for (int i = 0; i < kMaxVoices; ++i) {
@@ -106,8 +115,8 @@ void Cz1StandaloneEngine::reset() noexcept {
     dcInL_ = dcOutL_ = dcInR_ = dcOutR_ = 0.0f;
     telemetry_ = LiveTelemetry{};
 
-    refreshWaveformsForChip(0);
-    refreshWaveformsForChip(1);
+    for (int chip = 0; chip < kNumAsics; ++chip)
+        refreshWaveformsForChip(chip);
 }
 
 void Cz1StandaloneEngine::setTuningCallback(std::function<double(int midiNote)> noteToHzFn) {
@@ -121,8 +130,8 @@ void Cz1StandaloneEngine::setPolyLimit(int maxVoices) noexcept {
 void Cz1StandaloneEngine::setPatch(const Cz1Patch& patch) noexcept {
     const bool soloChanged = (patch.soloMode != patch_.soloMode);
     patch_ = patch;
-    refreshWaveformsForChip(0);
-    refreshWaveformsForChip(1);
+    for (int chip = 0; chip < kNumAsics; ++chip)
+        refreshWaveformsForChip(chip);
     if (soloChanged && patch_.soloMode) {
         for (int i = 1; i < kMaxVoices; ++i) {
             if (voices_[static_cast<size_t>(i)].active)
@@ -132,7 +141,9 @@ void Cz1StandaloneEngine::setPatch(const Cz1Patch& patch) noexcept {
 }
 
 void Cz1StandaloneEngine::refreshWaveformsForChip(int chip) noexcept {
-    Upd933& u = asic_[static_cast<size_t>(chip & 1)];
+    if (chip < 0 || chip >= kNumAsics)
+        return;
+    Upd933& u = asic_[static_cast<size_t>(chip)];
     const uint8_t ls = static_cast<uint8_t>(patch_.lineSelect & 3u);
 
     const Cz1Line& l1Src = (ls == 1) ? patch_.line2 : patch_.line1;
@@ -185,8 +196,8 @@ double Cz1StandaloneEngine::noteToHz(double fractionalMidiNote) const noexcept {
 
 void Cz1StandaloneEngine::updateVoicePitches(int vIdx, float vibSemis) noexcept {
     const auto& pv = voices_[static_cast<size_t>(vIdx)];
-    const int chip = vIdx >> 2;
-    const int pair = vIdx & 3;
+    const int chip = vIdx / kVoicesPerAsic;
+    const int pair = vIdx % kVoicesPerAsic;
     Upd933& u = asic_[static_cast<size_t>(chip)];
 
     const int effBendRange = (bendRangeOverride_ >= 0)
@@ -221,8 +232,8 @@ void Cz1StandaloneEngine::programEnvStage(int vIdx, int lineIdx, int envKind,
                                           uint8_t stage, bool forceReleaseZero) noexcept {
     auto& pv = voices_[static_cast<size_t>(vIdx)];
     auto& rt = pv.env[lineIdx][envKind];
-    const int chip = vIdx >> 2;
-    const int pair = vIdx & 3;
+    const int chip = vIdx / kVoicesPerAsic;
+    const int pair = vIdx % kVoicesPerAsic;
     const int hwVoice = (lineIdx == 0) ? line1HwVoice(pair) : line2HwVoice(pair);
     Upd933& u = asic_[static_cast<size_t>(chip)];
 
@@ -352,12 +363,14 @@ void Cz1StandaloneEngine::triggerVoice(int vIdx, int midiNote, int velocity, boo
     hasLastMonoNote_ = true;
     lastTriggeredVoice_ = vIdx;
 
+    const int chip = vIdx / kVoicesPerAsic;
+    const int pair = vIdx % kVoicesPerAsic;
+    activeChipMask_ |= static_cast<uint8_t>(1u << chip);
+
     if (!legato || !wasActive) {
         pv.vibPhase = 0.0;
         pv.vibDelayEnv = (patch_.vibratoDelay == 0) ? 1.0f : 0.0f;
 
-        const int chip = vIdx >> 2;
-        const int pair = vIdx & 3;
         // Phase-coherent reset on non-legato strike if voice was previously idle
         if (!wasActive) {
             asic_[static_cast<size_t>(chip)].writeRegister16(static_cast<uint8_t>(0x98 | line1HwVoice(pair)), 0u);
@@ -557,11 +570,13 @@ void Cz1StandaloneEngine::allSoundOff() noexcept {
         voices_[static_cast<size_t>(i)].keyDown = false;
         voices_[static_cast<size_t>(i)].sustained = false;
     }
-    asic_[0].reset();
-    asic_[1].reset();
+    for (int chip = 0; chip < kNumAsics; ++chip) {
+        asic_[static_cast<size_t>(chip)].reset();
+        asic_[static_cast<size_t>(chip)].setNoiseSeed(kAsicNoiseSeeds[static_cast<size_t>(chip)]);
+        refreshWaveformsForChip(chip);
+    }
+    activeChipMask_ = 0u;
     chorus_.reset();
-    refreshWaveformsForChip(0);
-    refreshWaveformsForChip(1);
     prev40kL_ = prev40kR_ = curr40kL_ = curr40kR_ = 0.0f;
     dcInL_ = dcOutL_ = dcInR_ = dcOutR_ = 0.0f;
     telemetry_ = LiveTelemetry{};
@@ -586,6 +601,7 @@ void Cz1StandaloneEngine::updateControlTick() noexcept {
 
     const uint8_t ls = static_cast<uint8_t>(patch_.lineSelect & 3u);
     int activeCount = 0;
+    uint8_t nextChipMask = 0u;
 
     for (int vIdx = 0; vIdx < kMaxVoices; ++vIdx) {
         auto& pv = voices_[static_cast<size_t>(vIdx)];
@@ -613,8 +629,8 @@ void Cz1StandaloneEngine::updateControlTick() noexcept {
         updateVoicePitches(vIdx, lfo * totalVibDepth);
 
         // Advance all 6 8-stage envelopes when Upd933 reaches current stage target
-        const int chip = vIdx >> 2;
-        const int pair = vIdx & 3;
+        const int chip = vIdx / kVoicesPerAsic;
+        const int pair = vIdx % kVoicesPerAsic;
         Upd933& u = asic_[static_cast<size_t>(chip)];
 
         for (int li = 0; li < 2; ++li) {
@@ -666,11 +682,14 @@ void Cz1StandaloneEngine::updateControlTick() noexcept {
             telemetry_.voiceLevels[static_cast<size_t>(vIdx)] = 0.0f;
         } else {
             ++activeCount;
+            nextChipMask |= static_cast<uint8_t>(1u << chip);
         }
     }
 
+    activeChipMask_ = nextChipMask;
     telemetry_.activeVoices = activeCount;
-    const auto& lead = voices_[static_cast<size_t>(lastTriggeredVoice_ & 7)];
+    const int leadIdx = std::clamp(lastTriggeredVoice_, 0, kMaxVoices - 1);
+    const auto& lead = voices_[static_cast<size_t>(leadIdx)];
     if (lead.active) {
         telemetry_.activeEnvStage[0] = static_cast<int8_t>(lead.env[0][2].stage); // DCO 1
         telemetry_.activeEnvStage[1] = static_cast<int8_t>(lead.env[0][1].stage); // DCW 1
@@ -678,8 +697,8 @@ void Cz1StandaloneEngine::updateControlTick() noexcept {
         telemetry_.activeEnvStage[3] = static_cast<int8_t>(lead.env[1][2].stage); // DCO 2
         telemetry_.activeEnvStage[4] = static_cast<int8_t>(lead.env[1][1].stage); // DCW 2
         telemetry_.activeEnvStage[5] = static_cast<int8_t>(lead.env[1][0].stage); // DCA 2
-        const int chip = (lastTriggeredVoice_ & 7) >> 2;
-        const int pair = (lastTriggeredVoice_ & 7) & 3;
+        const int chip = leadIdx / kVoicesPerAsic;
+        const int pair = leadIdx % kVoicesPerAsic;
         telemetry_.latestDcwNorm1 = std::clamp(
             static_cast<float>(asic_[static_cast<size_t>(chip)].dcwEnv(line1HwVoice(pair)).current >> Upd933::kEnvDcwShift) / 1016.0f,
             0.0f, 1.0f);
@@ -695,13 +714,22 @@ void Cz1StandaloneEngine::tickOne40kFrame(float& outL, float& outR) noexcept {
     if ((controlCounter_++ & kControlDividerMask) == 0u)
         updateControlTick();
 
-    const float s0 = static_cast<float>(asic_[0].tickSample()) * (1.0f / 16384.0f);
-    const float s1 = static_cast<float>(asic_[1].tickSample()) * (1.0f / 16384.0f);
+    float sumEven = 0.0f;
+    float sumOdd  = 0.0f;
+    for (int chip = 0; chip < kNumAsics; ++chip) {
+        if ((activeChipMask_ & static_cast<uint8_t>(1u << chip)) == 0u)
+            continue;
+        const float s = static_cast<float>(asic_[static_cast<size_t>(chip)].tickSample()) * (1.0f / 16384.0f);
+        if ((chip & 1) == 0)
+            sumEven += s;
+        else
+            sumOdd += s;
+    }
 
     const float spread = std::clamp(voiceSpread_, 0.0f, 1.0f) * 0.35f;
-    const float center = (s0 + s1) * (1.0f - spread);
-    const float dirL   = s0 * spread * 1.4f;
-    const float dirR   = s1 * spread * 1.4f;
+    const float center = (sumEven + sumOdd) * (1.0f - spread);
+    const float dirL   = sumEven * spread * 1.4f;
+    const float dirR   = sumOdd  * spread * 1.4f;
 
     float rawL = 0.0f, rawR = 0.0f;
     chorus_.processSample(center, dirL, dirR, patch_.chorusOn,

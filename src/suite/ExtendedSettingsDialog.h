@@ -61,6 +61,7 @@ struct ExtendedSettingsCapabilities
     bool showTooltips = true;
     bool showHoverBar = true;
     bool showKeyboardToggle = true;
+    int maxPolyphony = 24;
 };
 
 class ExtendedSettingsDialog final : public juce::Component
@@ -479,7 +480,9 @@ private:
                       [this](double v) { settings_.rt.masterTuneCents = v; emitChange(); });
         }
         if (caps_.showVoiceControls) {
-            addSlider("Polyphony Limit (0=Def):", 0.0, 64.0, 1.0, settings_.rt.polyphonyLimit,
+            const int maxPoly = std::max(1, caps_.maxPolyphony);
+            addSlider("Polyphony Limit (0=" + juce::String(maxPoly) + "):", 0.0, static_cast<double>(maxPoly), 1.0,
+                      std::clamp(settings_.rt.polyphonyLimit, 0, maxPoly),
                       [this](double v) { settings_.rt.polyphonyLimit = static_cast<int>(v); emitChange(); });
         }
         if (caps_.showVintageDrift) {

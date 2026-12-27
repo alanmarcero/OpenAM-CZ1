@@ -26,8 +26,8 @@ float evalPdCosineSample(uint8_t userWave, uint8_t winWave, uint16_t pos11, uint
 
 Cz1PdScope::Cz1PdScope() {
     setTitle("Phase Distortion Transfer & Waveform Scope");
-    setDescription("Real-time Phase Distortion d(phi) phase-warp transfer curve, dual-half-cycle waveform, and 8-voice meter");
-    setTooltip("Phase Distortion Analyzer: Left shows live d(phi) phase-angle distortion & Resonance window; Right shows synthesized dual-cycle PD wave, live stereo audio, and 8-voice activity");
+    setDescription("Real-time Phase Distortion d(phi) phase-warp transfer curve, dual-half-cycle waveform, and 24-voice meter");
+    setTooltip("Phase Distortion Analyzer: Left shows live d(phi) phase-angle distortion & Resonance window; Right shows synthesized dual-cycle PD wave, live stereo audio, and 24-voice activity");
     setWantsKeyboardFocus(false);
 }
 
@@ -51,9 +51,9 @@ void Cz1PdScope::paint(juce::Graphics& g) {
     g.setColour(Palette::kCardBorder);
     g.drawRoundedRectangle(b.reduced(0.5f), 4.0f, 1.0f);
 
-    // Sub-panes: Left = Phase Transfer d(phi), Middle = Dual-Cycle PD Wave + Live Scope, Right = 8-Voice Meter
+    // Sub-panes: Left = Phase Transfer d(phi), Middle = Dual-Cycle PD Wave + Live Scope, Right = 24-Voice Meter
     auto inner = b.reduced(8.0f, 6.0f);
-    const auto voicePane = inner.removeFromRight(66.0f);
+    const auto voicePane = inner.removeFromRight(84.0f);
     inner.removeFromRight(6.0f);
     const auto xferPane  = inner.removeFromLeft(182.0f);
     inner.removeFromLeft(8.0f);
@@ -225,11 +225,11 @@ void Cz1PdScope::paint(juce::Graphics& g) {
                    juce::Justification::centredLeft, false);
     }
 
-    // --- 3. Right Sub-Pane: 8-Voice Polyphonic Activity Bars (16 Oscillators) ---
+    // --- 3. Right Sub-Pane: 24-Voice Polyphonic Activity Bars (48 Oscillators, 3x8 bank grid) ---
     {
         g.setColour(Palette::kInkLabel);
         g.setFont(Cz1Fonts::instance().condensedBold(9.5f));
-        g.drawText("16 OSC", voicePane.withHeight(12.0f), juce::Justification::centred, false);
+        g.drawText("24 VOX", voicePane.withHeight(12.0f), juce::Justification::centred, false);
 
         const auto meterBox = voicePane.withTrimmedTop(14.0f);
         g.setColour(juce::Colour(0xff0b0f0c));
@@ -238,26 +238,38 @@ void Cz1PdScope::paint(juce::Graphics& g) {
         g.drawRoundedRectangle(meterBox, 3.0f, 0.9f);
 
         const auto innerM = meterBox.reduced(4.0f, 5.0f);
-        const float colW = innerM.getWidth() / 8.0f;
-        for (int v = 0; v < 8; ++v) {
-            const float x = innerM.getX() + static_cast<float>(v) * colW + 1.0f;
-            const float w = std::max(3.0f, colW - 2.0f);
-            const float barMaxH = innerM.getHeight() - 12.0f;
-            const float lv = std::clamp(voiceLevels_[static_cast<size_t>(v)], 0.0f, 1.0f);
+        constexpr int kRows = 3;
+        constexpr int kCols = 8;
+        constexpr float kFooterH = 12.0f;
+        constexpr float kRowGap = 4.0f;
+        const float gridH = innerM.getHeight() - kFooterH - 2.0f;
+        const float rowH = std::max(8.0f, (gridH - kRowGap * static_cast<float>(kRows - 1)) / static_cast<float>(kRows));
+        const float colW = innerM.getWidth() / static_cast<float>(kCols);
 
-            g.setColour(juce::Colour(0xff161e16));
-            g.fillRect(x, innerM.getY(), w, barMaxH);
+        for (int row = 0; row < kRows; ++row) {
+            const float ry = innerM.getY() + static_cast<float>(row) * (rowH + kRowGap);
+            for (int col = 0; col < kCols; ++col) {
+                const int v = row * kCols + col;
+                const float x = innerM.getX() + static_cast<float>(col) * colW + 1.0f;
+                const float w = std::max(3.0f, colW - 2.0f);
+                const float lv = std::clamp(voiceLevels_[static_cast<size_t>(v)], 0.0f, 1.0f);
 
-            if (lv > 0.01f) {
-                const float fh = barMaxH * lv;
-                g.setColour(v < 4 ? Palette::kLine1Lime : Palette::kLine2Cyan);
-                g.fillRect(x, innerM.getY() + barMaxH - fh, w, fh);
+                g.setColour(juce::Colour(0xff161e16));
+                g.fillRect(x, ry, w, rowH);
+
+                if (lv > 0.01f) {
+                    const float fh = rowH * lv;
+                    g.setColour(col < 4 ? Palette::kLine1Lime : Palette::kLine2Cyan);
+                    g.fillRect(x, ry + rowH - fh, w, fh);
+                }
             }
-            g.setColour(Palette::kInkMuted);
-            g.setFont(Cz1Fonts::instance().mono(7.5f));
-            g.drawText(juce::String(v + 1), juce::Rectangle<float>(x - 1.0f, innerM.getBottom() - 10.0f, w + 2.0f, 10.0f),
-                       juce::Justification::centred, false);
         }
+
+        g.setColour(Palette::kInkMuted);
+        g.setFont(Cz1Fonts::instance().mono(8.0f));
+        g.drawText(juce::String(activeVoices_) + "/24",
+                   juce::Rectangle<float>(innerM.getX(), innerM.getBottom() - kFooterH, innerM.getWidth(), kFooterH),
+                   juce::Justification::centred, false);
     }
 }
 

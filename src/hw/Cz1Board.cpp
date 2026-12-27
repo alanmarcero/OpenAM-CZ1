@@ -288,7 +288,8 @@ void Cz1Board::subMemWrite(uint16_t addr, uint8_t data) noexcept {
     }
 }
 
-bool Cz1Board::loadRoms(const Cz1RomSet& roms, bool coldBootInitialize) {
+bool Cz1Board::loadRoms(const Cz1RomSet& roms, bool coldBootInitialize,
+                        const uint8_t* preformattedNvram, size_t preformattedNvramLen) {
     if (!roms.hasSystemRoms())
         return false;
     mainRom_ = roms.mainRom;
@@ -301,6 +302,11 @@ bool Cz1Board::loadRoms(const Cz1RomSet& roms, bool coldBootInitialize) {
 
     romsLoaded_ = true;
     hasFormattedSnapshot_ = false;
+    if (preformattedNvram != nullptr && preformattedNvramLen == (0x2000u + 0x4000u)) {
+        std::memcpy(formattedMainRam_.data(), preformattedNvram, 0x2000u);
+        std::memcpy(formattedSubRam_.data(), preformattedNvram + 0x2000u, 0x4000u);
+        hasFormattedSnapshot_ = true;
+    }
     reset(coldBootInitialize);
     return true;
 }
@@ -365,6 +371,8 @@ void Cz1Board::reset(bool runSystemInitialize) {
                     break;
             }
             stepNativeSamples(4000);
+            mainRam_[0x0040] &= static_cast<uint8_t>(~0x04u);
+            mainCpu_.state().iram[0x40] &= static_cast<uint8_t>(~0x04u);
             midiTxBuf_.clear();
             return;
         }
@@ -716,6 +724,34 @@ bool Cz1Board::loadNvram(const uint8_t* data, size_t len) noexcept {
     return true;
 }
 
+bool Cz1Board::hasActiveAudio() const noexcept {
+    if (asicMute_)
+        return false;
+    for (int c = 0; c < 2; ++c) {
+        for (int v = 0; v < 8; ++v) {
+            const auto& dca = asic_[static_cast<size_t>(c)].dcaEnv(v);
+            if ((dca.current >> Upd933::kEnvDcaShift) > 1u)
+                return true;
+            if (dca.current != dca.target && (dca.target >> Upd933::kEnvDcaShift) > 1u)
+                return true;
+        }
+    }
+    return false;
+}
+
+int Cz1Board::activeVoiceCount() const noexcept {
+    int count = 0;
+    for (int v = 0; v < 4; ++v) {
+        const uint32_t a0 = std::max(asic_[0].dcaEnv(v * 2 + 1).current, asic_[0].dcaEnv(v * 2).current);
+        const uint32_t a1 = std::max(asic_[1].dcaEnv(v * 2 + 1).current, asic_[1].dcaEnv(v * 2).current);
+        if ((a0 >> Upd933::kEnvDcaShift) > 1u)
+            ++count;
+        if ((a1 >> Upd933::kEnvDcaShift) > 1u)
+            ++count;
+    }
+    return count;
+}
+
 std::array<float, 8> Cz1Board::voiceLevels() const noexcept {
     std::array<float, 8> lv{};
     for (int v = 0; v < 4; ++v) {
@@ -726,6 +762,366 @@ std::array<float, 8> Cz1Board::voiceLevels() const noexcept {
         lv[static_cast<size_t>(4 + v)] = std::clamp(static_cast<float>(a1 >> Upd933::kEnvDcaShift) / 511.0f, 0.0f, 1.0f);
     }
     return lv;
+}
+
+Cz1BoardRack::Cz1BoardRack() {
+    for (auto& b : boards_)
+        b = std::make_unique<Cz1Board>();
+    noteOwner_.fill(-1);
+}
+
+void Cz1BoardRack::wakeSecondaryBoards(int graceFrames) noexcept {
+    if (!isReady())
+        return;
+    for (int b = 1; b < kNumBoards; ++b)
+        tailFrames_[static_cast<size_t>(b)] = std::max(tailFrames_[static_cast<size_t>(b)], graceFrames);
+}
+
+void Cz1BoardRack::prepare(double hostSampleRate) noexcept {
+    hostSampleRate_ = std::max(8000.0, hostSampleRate);
+    syncGraceFrames_    = std::max(256, static_cast<int>(hostSampleRate_ * 0.08));
+    releaseGraceFrames_ = std::max(512, static_cast<int>(hostSampleRate_ * 0.25));
+    chorusTailFrames_   = std::max(256, static_cast<int>(hostSampleRate_ * 0.05));
+    pendingKeyOnFrames_ = std::max(128, static_cast<int>(hostSampleRate_ * 0.02));
+    for (auto& b : boards_)
+        b->prepare(hostSampleRate_);
+}
+
+bool Cz1BoardRack::loadRoms(const Cz1RomSet& roms, bool coldBootInitialize) {
+    noteOwner_.fill(-1);
+    noteAge_.fill(0u);
+    heldCount_.fill(0);
+    pendingKeyOns_.fill(0);
+    pendingDecayFrames_.fill(0);
+    tailFrames_.fill(0);
+    sustainedBoard_.fill(false);
+    sustainDown_ = false;
+    rrCursor_ = 0;
+
+    if (!boards_[0]->loadRoms(roms, coldBootInitialize))
+        return false;
+
+    const auto initNvram = boards_[0]->saveNvram();
+    for (int b = 1; b < kNumBoards; ++b) {
+        if (!boards_[static_cast<size_t>(b)]->loadRoms(roms, coldBootInitialize,
+                                                       initNvram.data(), initNvram.size())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Cz1BoardRack::selectCartridge(CartridgeSlot slot, const uint8_t* custom16k) {
+    for (auto& b : boards_)
+        b->selectCartridge(slot, custom16k);
+    wakeSecondaryBoards(syncGraceFrames_);
+}
+
+void Cz1BoardRack::setSoloMode(bool solo) noexcept {
+    if (soloMode_ == solo)
+        return;
+    soloMode_ = solo;
+    if (!soloMode_)
+        return;
+    // Release any held notes owned by secondary boards so mono solo lives cleanly on Board 0.
+    for (size_t n = 17; n <= 113; ++n) {
+        if (noteOwner_[n] > 0)
+            keyOff(static_cast<uint8_t>(n));
+    }
+}
+
+void Cz1BoardRack::setPolyLimit(int maxVoices) noexcept {
+    polyLimit_ = std::clamp(maxVoices, 1, kMaxVoices);
+}
+
+bool Cz1BoardRack::isSecondaryBoardAwake(int idx) const noexcept {
+    if (idx <= 0 || idx >= kNumBoards)
+        return false;
+    const size_t bi = static_cast<size_t>(idx);
+    const auto& brd = *boards_[bi];
+    return heldCount_[bi] > 0
+        || (sustainDown_ && sustainedBoard_[bi])
+        || brd.hasPendingInput()
+        || brd.hasActiveAudio()
+        || tailFrames_[bi] > 0;
+}
+
+void Cz1BoardRack::decayPendingKeyOns(int boardIdx, int numFrames) noexcept {
+    const size_t bi = static_cast<size_t>(boardIdx);
+    if (pendingDecayFrames_[bi] <= 0)
+        return;
+    pendingDecayFrames_[bi] = std::max(0, pendingDecayFrames_[bi] - numFrames);
+    if (pendingDecayFrames_[bi] == 0)
+        pendingKeyOns_[bi] = 0;
+}
+
+void Cz1BoardRack::updateSecondaryBoardSleep(int boardIdx, int numFrames) noexcept {
+    decayPendingKeyOns(boardIdx, numFrames);
+    const size_t bi = static_cast<size_t>(boardIdx);
+    const auto& brd = *boards_[bi];
+    if (heldCount_[bi] > 0 || (sustainDown_ && sustainedBoard_[bi])) {
+        tailFrames_[bi] = std::max(tailFrames_[bi], releaseGraceFrames_);
+        return;
+    }
+    if (brd.hasPendingInput()) {
+        tailFrames_[bi] = std::max(tailFrames_[bi], syncGraceFrames_);
+        return;
+    }
+    if (brd.hasActiveAudio()) {
+        tailFrames_[bi] = std::max(tailFrames_[bi], chorusTailFrames_);
+        return;
+    }
+    tailFrames_[bi] = std::max(0, tailFrames_[bi] - numFrames);
+}
+
+void Cz1BoardRack::keyOn(uint8_t midiNote, uint8_t velocity) noexcept {
+    if (velocity == 0) {
+        keyOff(midiNote);
+        return;
+    }
+    const uint8_t clamped = std::clamp<uint8_t>(midiNote, 17u, 113u);
+    const int effLimit = soloMode_ ? 1 : std::clamp(polyLimit_, 1, kMaxVoices);
+    const int usableBoards = (effLimit <= 1)
+        ? 1
+        : std::clamp((effLimit + kVoicesPerBoard - 1) / kVoicesPerBoard, 1, kNumBoards);
+
+    const int prevOwner = noteOwner_[clamped];
+    if (prevOwner >= 0 && prevOwner < kNumBoards)
+        keyOff(clamped);
+
+    int target = -1;
+    if (effLimit <= 1) {
+        target = 0;
+    } else if (prevOwner >= 0 && prevOwner < usableBoards) {
+        target = prevOwner;
+    } else {
+        int totalHeld = 0;
+        for (int b = 0; b < kNumBoards; ++b)
+            totalHeld += heldCount_[static_cast<size_t>(b)];
+        if (totalHeld >= effLimit) {
+            int oldestNote = -1;
+            uint64_t oldestAge = UINT64_MAX;
+            for (size_t n = 17; n <= 113; ++n) {
+                if (noteOwner_[n] >= 0 && noteAge_[n] < oldestAge) {
+                    oldestAge = noteAge_[n];
+                    oldestNote = static_cast<int>(n);
+                }
+            }
+            if (oldestNote >= 0) {
+                const int stolenBoard = noteOwner_[static_cast<size_t>(oldestNote)];
+                keyOff(static_cast<uint8_t>(oldestNote));
+                if (stolenBoard < usableBoards)
+                    target = stolenBoard;
+            }
+        }
+        // Prefer Board 0..N while free capacity exists so Boards 1..2 sleep during <=8 voice play.
+        for (int b = 0; target < 0 && b < usableBoards; ++b) {
+            const size_t bi = static_cast<size_t>(b);
+            const int busy = std::max(heldCount_[bi], boards_[bi]->activeVoiceCount() + pendingKeyOns_[bi]);
+            if (busy < kVoicesPerBoard)
+                target = b;
+        }
+        // When all usable boards are saturated, pick least-busy with round-robin tie-breaking.
+        if (target < 0) {
+            target = rrCursor_ % usableBoards;
+            int minHeld = heldCount_[static_cast<size_t>(target)];
+            for (int step = 1; step < usableBoards; ++step) {
+                const int cand = (rrCursor_ + step) % usableBoards;
+                if (heldCount_[static_cast<size_t>(cand)] < minHeld) {
+                    minHeld = heldCount_[static_cast<size_t>(cand)];
+                    target = cand;
+                }
+            }
+            rrCursor_ = (target + 1) % usableBoards;
+        }
+    }
+
+    const size_t ti = static_cast<size_t>(target);
+    boards_[ti]->keyOn(clamped, velocity);
+    noteOwner_[clamped] = static_cast<int8_t>(target);
+    noteAge_[clamped] = ++noteSeq_;
+    ++heldCount_[ti];
+    ++pendingKeyOns_[ti];
+    pendingDecayFrames_[ti] = pendingKeyOnFrames_;
+    if (sustainDown_)
+        sustainedBoard_[ti] = true;
+    if (target > 0)
+        tailFrames_[ti] = std::max(tailFrames_[ti], releaseGraceFrames_);
+}
+
+void Cz1BoardRack::keyOff(uint8_t midiNote) noexcept {
+    const uint8_t clamped = std::clamp<uint8_t>(midiNote, 17u, 113u);
+    const int owner = noteOwner_[clamped];
+    if (owner < 0 || owner >= kNumBoards)
+        return;
+
+    const size_t oi = static_cast<size_t>(owner);
+    boards_[oi]->keyOff(clamped);
+    noteOwner_[clamped] = -1;
+    heldCount_[oi] = std::max(0, heldCount_[oi] - 1);
+    if (owner > 0) {
+        if (sustainDown_)
+            sustainedBoard_[oi] = true;
+        tailFrames_[oi] = std::max(tailFrames_[oi], releaseGraceFrames_);
+    }
+}
+
+void Cz1BoardRack::setPitchBend14(int value14) noexcept {
+    for (auto& b : boards_)
+        b->setPitchBend14(value14);
+}
+
+void Cz1BoardRack::setModWheel7(int value7) noexcept {
+    for (auto& b : boards_)
+        b->setModWheel7(value7);
+}
+
+void Cz1BoardRack::setAftertouch7(int value7) noexcept {
+    for (auto& b : boards_)
+        b->setAftertouch7(value7);
+}
+
+void Cz1BoardRack::setSustainPedal(bool down) noexcept {
+    sustainDown_ = down;
+    for (int b = 0; b < kNumBoards; ++b) {
+        const size_t bi = static_cast<size_t>(b);
+        boards_[bi]->setSustainPedal(down);
+        if (down && heldCount_[bi] > 0) {
+            sustainedBoard_[bi] = true;
+        } else if (!down && sustainedBoard_[bi]) {
+            sustainedBoard_[bi] = false;
+            if (b > 0)
+                tailFrames_[bi] = std::max(tailFrames_[bi], releaseGraceFrames_);
+        }
+    }
+}
+
+void Cz1BoardRack::allNotesOff() noexcept {
+    sustainDown_ = false;
+    noteOwner_.fill(-1);
+    boards_[0]->allNotesOff();
+    heldCount_[0] = 0;
+    sustainedBoard_[0] = false;
+    for (int b = 1; b < kNumBoards; ++b) {
+        const size_t bi = static_cast<size_t>(b);
+        const bool wasActive = isSecondaryBoardAwake(b);
+        heldCount_[bi] = 0;
+        sustainedBoard_[bi] = false;
+        if (wasActive) {
+            boards_[bi]->allNotesOff();
+            tailFrames_[bi] = std::max(tailFrames_[bi], releaseGraceFrames_);
+        } else {
+            boards_[bi]->setSustainPedal(false);
+        }
+    }
+}
+
+void Cz1BoardRack::allSoundOff() noexcept {
+    for (int b = 0; b < kNumBoards; ++b) {
+        const size_t bi = static_cast<size_t>(b);
+        const bool wasActive = (b == 0) || isSecondaryBoardAwake(b);
+        if (wasActive)
+            boards_[bi]->allSoundOff();
+        else
+            boards_[bi]->setSustainPedal(false);
+        heldCount_[bi] = 0;
+        pendingKeyOns_[bi] = 0;
+        pendingDecayFrames_[bi] = 0;
+        sustainedBoard_[bi] = false;
+        tailFrames_[bi] = (b > 0 && wasActive) ? syncGraceFrames_ : 0;
+    }
+    noteOwner_.fill(-1);
+    sustainDown_ = false;
+}
+
+void Cz1BoardRack::pushMidiBytes(const uint8_t* bytes, size_t len) noexcept {
+    if (bytes == nullptr || len == 0)
+        return;
+    for (auto& b : boards_)
+        b->pushMidiBytes(bytes, len);
+    wakeSecondaryBoards(syncGraceFrames_);
+}
+
+void Cz1BoardRack::popMidiOutBytes(std::vector<uint8_t>& out) noexcept {
+    boards_[0]->popMidiOutBytes(out);
+    for (int b = 1; b < kNumBoards; ++b)
+        boards_[static_cast<size_t>(b)]->discardMidiOutBytes();
+}
+
+void Cz1BoardRack::writeInternalRamTone(int slot0to63, const RawCz1Tone& tone) noexcept {
+    for (auto& b : boards_)
+        b->writeInternalRamTone(slot0to63, tone);
+}
+
+void Cz1BoardRack::applyToneViaSysex(const RawCz1Tone& tone) noexcept {
+    for (auto& b : boards_)
+        b->applyToneViaSysex(tone);
+    wakeSecondaryBoards(syncGraceFrames_);
+}
+
+bool Cz1BoardRack::loadNvram(const uint8_t* data, size_t len) noexcept {
+    bool ok = true;
+    for (auto& b : boards_)
+        ok = b->loadNvram(data, len) && ok;
+    return ok;
+}
+
+void Cz1BoardRack::stepNativeSamples(int numNativeSamples) noexcept {
+    if (numNativeSamples <= 0 || !isReady())
+        return;
+    boards_[0]->stepNativeSamples(numNativeSamples);
+    const int equivFrames = std::max(1, static_cast<int>(
+        static_cast<double>(numNativeSamples) * (hostSampleRate_ / Upd933::kNativeSampleRate)));
+    decayPendingKeyOns(0, equivFrames);
+    for (int b = 1; b < kNumBoards; ++b) {
+        if (!isSecondaryBoardAwake(b))
+            continue;
+        boards_[static_cast<size_t>(b)]->stepNativeSamples(numNativeSamples);
+        boards_[static_cast<size_t>(b)]->discardMidiOutBytes();
+        updateSecondaryBoardSleep(b, equivFrames);
+    }
+}
+
+void Cz1BoardRack::renderFrames(float* outL, float* outR, int numFrames) noexcept {
+    if (numFrames <= 0)
+        return;
+    if (!isReady()) {
+        std::fill_n(outL, numFrames, 0.0f);
+        std::fill_n(outR, numFrames, 0.0f);
+        return;
+    }
+
+    boards_[0]->renderFrames(outL, outR, numFrames);
+    decayPendingKeyOns(0, numFrames);
+
+    for (int b = 1; b < kNumBoards; ++b) {
+        if (!isSecondaryBoardAwake(b))
+            continue;
+
+        int offset = 0;
+        while (offset < numFrames) {
+            const int slice = std::min(kMixChunkFrames, numFrames - offset);
+            boards_[static_cast<size_t>(b)]->renderFrames(mixL_.data(), mixR_.data(), slice);
+            for (int i = 0; i < slice; ++i) {
+                outL[offset + i] += mixL_[static_cast<size_t>(i)];
+                outR[offset + i] += mixR_[static_cast<size_t>(i)];
+            }
+            offset += slice;
+        }
+        boards_[static_cast<size_t>(b)]->discardMidiOutBytes();
+        updateSecondaryBoardSleep(b, numFrames);
+    }
+}
+
+std::array<float, Cz1BoardRack::kMaxVoices> Cz1BoardRack::voiceLevels() const noexcept {
+    std::array<float, kMaxVoices> out{};
+    for (int b = 0; b < kNumBoards; ++b) {
+        if (b > 0 && !isSecondaryBoardAwake(b))
+            continue;
+        const auto lv = boards_[static_cast<size_t>(b)]->voiceLevels();
+        std::copy(lv.begin(), lv.end(), out.begin() + b * kVoicesPerBoard);
+    }
+    return out;
 }
 
 } // namespace cz1

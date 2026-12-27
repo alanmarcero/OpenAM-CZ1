@@ -61,7 +61,7 @@ struct UiSnapshot {
     float limiterGrDb = 0.0f;
     bool limiterClipped = false;
 
-    std::array<float, 8> voiceLevels{};
+    std::array<float, cz1::Cz1StandaloneEngine::kMaxVoices> voiceLevels{};
     std::array<int8_t, 6> activeEnvStage{-1, -1, -1, -1, -1, -1};
     float liveDcwNorm1 = 0.5f;
     float liveDcwNorm2 = 0.5f;
@@ -315,7 +315,7 @@ private:
 
     mutable std::mutex boardMutex_;
     cz1::Cz1RomSet romSet_{};
-    std::unique_ptr<cz1::Cz1Board> board_;
+    std::unique_ptr<cz1::Cz1BoardRack> board_;
     cz1::Cz1StandaloneEngine standalone_;
     suite::AnalogUnisonEnsemble analogUnison_;
     suite::AnalogUnisonParamRefs unisonRefs_;

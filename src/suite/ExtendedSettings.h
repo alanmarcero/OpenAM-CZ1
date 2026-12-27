@@ -793,7 +793,7 @@ struct ExtendedSettings
 
         rt.masterTuneA4Hz = std::clamp(xml->getDoubleAttribute("masterTuneA4Hz", rt.masterTuneA4Hz), 415.0, 466.0);
         rt.masterTuneCents = std::clamp(xml->getDoubleAttribute("masterTuneCents", rt.masterTuneCents), -100.0, 100.0);
-        rt.polyphonyLimit = std::clamp(xml->getIntAttribute("polyphonyLimit", rt.polyphonyLimit), 0, 64);
+        rt.polyphonyLimit = std::clamp(xml->getIntAttribute("polyphonyLimit", rt.polyphonyLimit), 0, 24);
         rt.voiceStealPriority = std::clamp(xml->getIntAttribute("voiceStealPriority", rt.voiceStealPriority), 0, 3);
         rt.notePriority = std::clamp(xml->getIntAttribute("notePriority", rt.notePriority), 0, 2);
         rt.scaleLockRoot = std::clamp(xml->getIntAttribute("scaleLockRoot", rt.scaleLockRoot), 0, 11);
