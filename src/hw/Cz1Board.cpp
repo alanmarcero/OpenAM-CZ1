@@ -4,6 +4,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#if defined(_M_X64) || defined(_M_IX86) || defined(__i386__) || defined(__x86_64__)
+ #include <immintrin.h>
+ #include <pmmintrin.h>
+ #include <xmmintrin.h>
+#endif
 
 namespace cz1 {
 
@@ -27,6 +32,11 @@ void Cz1Board::prepare(double hostSampleRate) noexcept {
 }
 
 void Cz1Board::wireBuses() {
+    mainCpu_.setFastMemory(mainRom_.data(), static_cast<uint32_t>(mainRom_.size()),
+                           mainRam_.data(), 0x8000u, static_cast<uint32_t>(mainRam_.size()));
+    subCpu_.setFastMemory(subRom_.data(), static_cast<uint32_t>(subRom_.size()),
+                          subRam_.data(), 0x4000u, static_cast<uint32_t>(subRam_.size()));
+
     // Main CPU (uPD7810 @ 15 MHz)
     mainCpu_.onMemRead  = [this](uint16_t addr) { return mainMemRead(addr); };
     mainCpu_.onMemWrite = [this](uint16_t addr, uint8_t d) { mainMemWrite(addr, d); };
@@ -764,10 +774,185 @@ std::array<float, 8> Cz1Board::voiceLevels() const noexcept {
     return lv;
 }
 
+MultiBoardPool& MultiBoardPool::instance() noexcept {
+    static MultiBoardPool pool;
+    return pool;
+}
+
+MultiBoardPool::~MultiBoardPool() {
+    // Never join threads in a static destructor at DLL unload to avoid Windows loader-lock deadlocks.
+    stop_.store(true, std::memory_order_release);
+    cv_.notify_all();
+    size_t i = 0;
+    while (i < workers_.size()) {
+        if (workers_[i].joinable())
+            workers_[i].detach();
+        ++i;
+    }
+}
+
+void MultiBoardPool::acquire() {
+    std::lock_guard<std::mutex> lk(lifecycleMtx_);
+    if (refCount_++ > 0)
+        return;
+
+    stop_.store(false, std::memory_order_release);
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned avail = (hw == 0u) ? 2u : (hw - 1u);
+    const unsigned count = std::min<unsigned>(2u, avail);
+    workers_.reserve(count);
+    unsigned i = 0;
+    while (i < count) {
+        workers_.emplace_back([this]() { workerLoop(); });
+        ++i;
+    }
+}
+
+void MultiBoardPool::release() noexcept {
+    std::lock_guard<std::mutex> lk(lifecycleMtx_);
+    if (refCount_ <= 0)
+        return;
+    --refCount_;
+    if (refCount_ > 0)
+        return;
+
+    {
+        std::lock_guard<std::mutex> wlk(workMtx_);
+        stop_.store(true, std::memory_order_release);
+    }
+    cv_.notify_all();
+
+    size_t i = 0;
+    while (i < workers_.size()) {
+        if (workers_[i].joinable())
+            workers_[i].join();
+        ++i;
+    }
+    workers_.clear();
+}
+
+void MultiBoardPool::workerLoop() noexcept {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__i386__) || defined(__x86_64__)
+    _MM_SET_FLUSH_ZERO_MODE(_MM_FLUSH_ZERO_ON);
+    _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);
+#endif
+    uint64_t seenEpoch = 0;
+    while (!stop_.load(std::memory_order_acquire)) {
+        bool didWork = false;
+        size_t s = 0;
+        while (s < kMaxSlots) {
+            auto& slot = slots_[s];
+            ++s;
+            if (!slot.active.load(std::memory_order_acquire))
+                continue;
+            slot.workersInSlot.fetch_add(1, std::memory_order_acq_rel);
+            if (slot.active.load(std::memory_order_acquire)) {
+                while (true) {
+                    const int idx = slot.next.fetch_add(1, std::memory_order_acq_rel);
+                    if (idx >= slot.count)
+                        break;
+                    const auto ui = static_cast<size_t>(idx);
+                    slot.boards[ui]->renderFrames(slot.outL[ui], slot.outR[ui], slot.slice);
+                    slot.done.fetch_add(1, std::memory_order_acq_rel);
+                    didWork = true;
+                }
+            }
+            slot.workersInSlot.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        if (didWork)
+            continue;
+
+        std::unique_lock<std::mutex> lk(workMtx_);
+        cv_.wait(lk, [this, seenEpoch]() {
+            return stop_.load(std::memory_order_acquire) || workEpoch_ != seenEpoch;
+        });
+        seenEpoch = workEpoch_;
+    }
+}
+
+void MultiBoardPool::renderParallel(Cz1Board* primary, float* primL, float* primR,
+                                    Cz1Board* const* secBoards, float* const* secL, float* const* secR,
+                                    int numSec, int sliceFrames) noexcept {
+    Slot* claimed = nullptr;
+    if (!stop_.load(std::memory_order_acquire)) {
+        size_t s = 0;
+        while (s < kMaxSlots) {
+            if (!slots_[s].inUse.exchange(true, std::memory_order_acq_rel)) {
+                claimed = &slots_[s];
+                break;
+            }
+            ++s;
+        }
+    }
+
+    if (claimed == nullptr) {
+        primary->renderFrames(primL, primR, sliceFrames);
+        int i = 0;
+        while (i < numSec) {
+            secBoards[i]->renderFrames(secL[i], secR[i], sliceFrames);
+            ++i;
+        }
+        return;
+    }
+
+    int i = 0;
+    while (i < numSec) {
+        const auto ui = static_cast<size_t>(i);
+        claimed->boards[ui] = secBoards[i];
+        claimed->outL[ui] = secL[i];
+        claimed->outR[ui] = secR[i];
+        ++i;
+    }
+    claimed->slice = sliceFrames;
+    claimed->count = numSec;
+    claimed->next.store(0, std::memory_order_relaxed);
+    claimed->done.store(0, std::memory_order_relaxed);
+    claimed->active.store(true, std::memory_order_release);
+
+    {
+        std::lock_guard<std::mutex> lk(workMtx_);
+        ++workEpoch_;
+    }
+    if (numSec > 1)
+        cv_.notify_all();
+    if (numSec <= 1)
+        cv_.notify_one();
+
+    primary->renderFrames(primL, primR, sliceFrames);
+
+    while (true) {
+        const int idx = claimed->next.fetch_add(1, std::memory_order_acq_rel);
+        if (idx >= numSec)
+            break;
+        const auto ui = static_cast<size_t>(idx);
+        claimed->boards[ui]->renderFrames(claimed->outL[ui], claimed->outR[ui], sliceFrames);
+        claimed->done.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    claimed->active.store(false, std::memory_order_release);
+    int spins = 0;
+    while (claimed->done.load(std::memory_order_acquire) < numSec
+           || claimed->workersInSlot.load(std::memory_order_acquire) > 0) {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__i386__) || defined(__x86_64__)
+        _mm_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+        if (++spins > 4096)
+            std::this_thread::yield();
+    }
+    claimed->inUse.store(false, std::memory_order_release);
+}
+
 Cz1BoardRack::Cz1BoardRack() {
+    MultiBoardPool::instance().acquire();
     for (auto& b : boards_)
         b = std::make_unique<Cz1Board>();
     noteOwner_.fill(-1);
+}
+
+Cz1BoardRack::~Cz1BoardRack() {
+    MultiBoardPool::instance().release();
 }
 
 void Cz1BoardRack::wakeSecondaryBoards(int graceFrames) noexcept {
@@ -1091,25 +1276,58 @@ void Cz1BoardRack::renderFrames(float* outL, float* outR, int numFrames) noexcep
         return;
     }
 
-    boards_[0]->renderFrames(outL, outR, numFrames);
-    decayPendingKeyOns(0, numFrames);
-
-    for (int b = 1; b < kNumBoards; ++b) {
-        if (!isSecondaryBoardAwake(b))
-            continue;
-
-        int offset = 0;
-        while (offset < numFrames) {
-            const int slice = std::min(kMixChunkFrames, numFrames - offset);
-            boards_[static_cast<size_t>(b)]->renderFrames(mixL_.data(), mixR_.data(), slice);
-            for (int i = 0; i < slice; ++i) {
-                outL[offset + i] += mixL_[static_cast<size_t>(i)];
-                outR[offset + i] += mixR_[static_cast<size_t>(i)];
-            }
-            offset += slice;
+    std::array<int, kNumBoards - 1> awakeIdx{};
+    std::array<Cz1Board*, kNumBoards - 1> secBoards{};
+    std::array<float*, kNumBoards - 1> secL{};
+    std::array<float*, kNumBoards - 1> secR{};
+    int numSec = 0;
+    int b = 1;
+    while (b < kNumBoards) {
+        if (isSecondaryBoardAwake(b)) {
+            const auto si = static_cast<size_t>(numSec);
+            awakeIdx[si] = b;
+            secBoards[si] = boards_[static_cast<size_t>(b)].get();
+            secL[si] = mixL_[si].data();
+            secR[si] = mixR_[si].data();
+            ++numSec;
         }
-        boards_[static_cast<size_t>(b)]->discardMidiOutBytes();
-        updateSecondaryBoardSleep(b, numFrames);
+        ++b;
+    }
+
+    if (numSec == 0) {
+        boards_[0]->renderFrames(outL, outR, numFrames);
+        decayPendingKeyOns(0, numFrames);
+        return;
+    }
+
+    int offset = 0;
+    while (offset < numFrames) {
+        const int slice = std::min(kMixChunkFrames, numFrames - offset);
+        MultiBoardPool::instance().renderParallel(
+            boards_[0].get(), outL + offset, outR + offset,
+            secBoards.data(), secL.data(), secR.data(), numSec, slice);
+        int si = 0;
+        while (si < numSec) {
+            const auto usi = static_cast<size_t>(si);
+            int i = 0;
+            while (i < slice) {
+                const auto ui = static_cast<size_t>(i);
+                outL[offset + i] += mixL_[usi][ui];
+                outR[offset + i] += mixR_[usi][ui];
+                ++i;
+            }
+            ++si;
+        }
+        offset += slice;
+    }
+
+    decayPendingKeyOns(0, numFrames);
+    int si = 0;
+    while (si < numSec) {
+        const int bi = awakeIdx[static_cast<size_t>(si)];
+        boards_[static_cast<size_t>(bi)]->discardMidiOutBytes();
+        updateSecondaryBoardSleep(bi, numFrames);
+        ++si;
     }
 }
 

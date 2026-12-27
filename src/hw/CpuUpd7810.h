@@ -164,8 +164,41 @@ public:
     void setRegDE(uint16_t w) noexcept { s_.d = static_cast<uint8_t>(w >> 8); s_.e = static_cast<uint8_t>(w & 0xFF); }
     void setRegHL(uint16_t w) noexcept { s_.h = static_cast<uint8_t>(w >> 8); s_.l = static_cast<uint8_t>(w & 0xFF); }
 
-    uint8_t readMem(uint16_t addr) const;
-    void writeMem(uint16_t addr, uint8_t val);
+    void setFastMemory(const uint8_t* rom, uint32_t romSize,
+                       uint8_t* ram = nullptr, uint16_t ramBase = 0, uint32_t ramSize = 0) noexcept {
+        fastRom_ = rom;
+        fastRomSize_ = (rom != nullptr) ? romSize : 0u;
+        fastRam_ = ram;
+        fastRamBase_ = ramBase;
+        fastRamSize_ = (ram != nullptr) ? ramSize : 0u;
+    }
+
+    uint8_t readMem(uint16_t addr) const {
+        if (addr >= 0xFF00u && (s_.mm & 0x08u) != 0u)
+            return s_.iram[addr & 0xFFu];
+        if (addr < fastRomSize_)
+            return fastRom_[addr];
+        const uint32_t ramOff = static_cast<uint32_t>(addr) - fastRamBase_;
+        if (ramOff < fastRamSize_)
+            return fastRam_[ramOff];
+        if (onMemRead)
+            return onMemRead(addr);
+        return 0xFFu;
+    }
+
+    void writeMem(uint16_t addr, uint8_t val) {
+        if (addr >= 0xFF00u && (s_.mm & 0x08u) != 0u) {
+            s_.iram[addr & 0xFFu] = val;
+            return;
+        }
+        const uint32_t ramOff = static_cast<uint32_t>(addr) - fastRamBase_;
+        if (ramOff < fastRamSize_) {
+            fastRam_[ramOff] = val;
+            return;
+        }
+        if (onMemWrite)
+            onMemWrite(addr, val);
+    }
 
     // Bus & peripheral callbacks
     MemReadFn onMemRead;
@@ -182,9 +215,23 @@ public:
 
 private:
     State s_{};
+    const uint8_t* fastRom_ = nullptr;
+    uint32_t fastRomSize_ = 0;
+    uint8_t* fastRam_ = nullptr;
+    uint32_t fastRamBase_ = 0;
+    uint32_t fastRamSize_ = 0;
 
-    uint8_t fetch8();
-    uint16_t fetch16();
+    uint8_t fetch8() {
+        const uint8_t v = readMem(s_.pc);
+        s_.pc = static_cast<uint16_t>(s_.pc + 1u);
+        return v;
+    }
+
+    uint16_t fetch16() {
+        const uint8_t lo = fetch8();
+        const uint8_t hi = fetch8();
+        return static_cast<uint16_t>((uint16_t(hi) << 8) | lo);
+    }
     uint16_t workingAddr(uint8_t offset) const noexcept {
         return static_cast<uint16_t>((uint16_t(s_.v) << 8) | offset);
     }

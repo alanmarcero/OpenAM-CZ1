@@ -32,8 +32,8 @@ jobs:
         run: |
           $v = (Get-Content VERSION -First 1).Trim()
           echo "version=$v" >> $env:GITHUB_OUTPUT
-      - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DOPENAM_CZ1_BUILD_PLUGIN=ON -DOPENAM_CZ1_BUILD_TESTS=OFF -DOPENAM_CZ1_BUILD_SHOT=OFF
+      - name: Configure (Windows ClangCL)
+        run: cmake -B build -T ClangCL -DCMAKE_BUILD_TYPE=Release -DOPENAM_CZ1_BUILD_PLUGIN=ON -DOPENAM_CZ1_BUILD_TESTS=OFF -DOPENAM_CZ1_BUILD_SHOT=OFF
       - name: Build VST3, CLAP, Standalone
         run: cmake --build build --config Release --target OpenAM_CZ1_VST3 OpenAM_CZ1_CLAP OpenAM_CZ1_Standalone -j 4
       - name: Download pluginval
@@ -59,10 +59,10 @@ jobs:
           $vst3 = "build\OpenAM_CZ1_artefacts\Release\VST3\OpenAM-CZ1.vst3"
           $exe = "build\OpenAM_CZ1_artefacts\Release\Standalone\OpenAM-CZ1.exe"
           $clap = "build\OpenAM_CZ1_artefacts\Release\CLAP\OpenAM-CZ1.clap"
-          if (-not (Test-Path $vst3)) { Write-Error "Missing VST3 bundle: $vst3"; exit 1 }
+          if (-not (Test-Path $vst3)) { throw "Missing VST3 bundle: $vst3" }
           $vst3Bin = Get-ChildItem -Path "$vst3\Contents\x86_64-win\*.vst3" -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
-          if (-not $vst3Bin) { Write-Error "Missing or empty VST3 binary in $vst3\Contents\x86_64-win"; exit 1 }
-          if (-not (Test-Path $exe)) { Write-Error "Missing Standalone binary: $exe"; exit 1 }
+          if (-not $vst3Bin) { throw "Missing or empty VST3 binary in $vst3\Contents\x86_64-win" }
+          if (-not (Test-Path $exe)) { throw "Missing Standalone binary: $exe" }
           Copy-Item -Recurse $vst3 "$stage/"
           Copy-Item $exe "$stage/"
           if (Test-Path $clap) { Copy-Item -Recurse $clap "$stage/" }

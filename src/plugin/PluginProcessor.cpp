@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#if defined(_M_X64) || defined(_M_IX86) || defined(__i386__) || defined(__x86_64__)
+ #include <immintrin.h>
+#endif
 
 namespace cz1_plugin {
 
@@ -46,6 +49,7 @@ OpenAMCZ1Processor::OpenAMCZ1Processor(const ProcessorOptions& opts)
       midiCc_(apvts_),
       patchManager_(kPluginFolderName),
       board_(std::make_unique<cz1::Cz1BoardRack>()) {
+    cz1::MultiBoardPool::instance().acquire();
     bindParamRefs();
     unisonRefs_.bind(apvts_);
 
@@ -90,6 +94,8 @@ OpenAMCZ1Processor::~OpenAMCZ1Processor() {
         if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*>(param))
             apvts_.removeParameterListener(ranged->paramID, this);
     }
+    board_.reset();
+    cz1::MultiBoardPool::instance().release();
 }
 
 juce::File OpenAMCZ1Processor::dataRootDir() const {
@@ -463,6 +469,7 @@ void OpenAMCZ1Processor::applyPatchToApvts(const cz1::Cz1Patch& p, bool respectL
     }
 
     suppressParamListener_.store(false, std::memory_order_release);
+    apvtsDirty_.store(true, std::memory_order_release);
 
     // Queue tone update for Hardware ROM board if active
     UiCmd cmd{};
@@ -481,6 +488,7 @@ void OpenAMCZ1Processor::parameterChanged(const juce::String& paramID, float) {
         return;
     if (paramID.startsWith("openam_unison_"))
         return;
+    apvtsDirty_.store(true, std::memory_order_release);
     patchDirty_.store(true, std::memory_order_release);
     hwToneSyncPending_.store(true, std::memory_order_release);
     if (lastSession_)
@@ -499,7 +507,10 @@ void OpenAMCZ1Processor::prepareToPlay(double sampleRate, int /*samplesPerBlock*
     hwMidiOutScratch_.reserve(1024);
 
     standalone_.prepare(sampleRate_);
-    standalone_.setPatch(readCurrentPatchFromApvts());
+    lastLivePatch_ = readCurrentPatchFromApvts();
+    hasLivePatch_ = true;
+    apvtsDirty_.store(false, std::memory_order_release);
+    standalone_.setPatch(lastLivePatch_);
 
     {
         std::scoped_lock lk(boardMutex_);
@@ -725,7 +736,13 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
     if (msg.isController()) {
         const int cc  = msg.getControllerNumber();
         const int val = msg.getControllerValue();
-        midiCc_.applyCc(cc, val);
+        if (midiCc_.applyCc(cc, val)) {
+            rtLastCcRev_ = midiCc_.revision();
+            lastLivePatch_ = readCurrentPatchFromApvts();
+            hasLivePatch_ = true;
+            standalone_.setPatch(lastLivePatch_);
+            hwToneSyncPending_.store(true, std::memory_order_release);
+        }
 
         if (cc == 0) {
             pendingMidiBankMsb_ = val;
@@ -767,25 +784,71 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     const int numSamples = buffer.getNumSamples();
     const int numCh = buffer.getNumChannels();
 
-    const suite::RtSettings rtSet = rtSettingsBuf_.read();
-    const cz1::Cz1Patch livePatch = readCurrentPatchFromApvts();
-
-    if (mtsClient_.hasMaster()) {
-        for (int n = 0; n < 128; ++n) {
-            const double h = mtsClient_.noteToHz(n, -1);
-            rtMtsHz_[static_cast<size_t>(n)] = (h > 1.0 && std::isfinite(h))
-                ? h
-                : (440.0 * std::exp2((double(n) - 69.0) / 12.0));
+    const EngineMode reqMode = engineMode();
+    const bool wantHwBoard = (reqMode != EngineMode::StandalonePd);
+    std::unique_lock<std::mutex> boardLock(boardMutex_, std::defer_lock);
+    if (wantHwBoard) {
+        (void)boardLock.try_lock();
+        int retry = 0;
+        while (!boardLock.owns_lock() && retry < 8) {
+            int spin = 0;
+            while (spin < 64) {
+#if defined(_M_X64) || defined(_M_IX86) || defined(__i386__) || defined(__x86_64__)
+                _mm_pause();
+#elif defined(__aarch64__)
+                __asm__ __volatile__("yield" ::: "memory");
+#endif
+                ++spin;
+            }
+            (void)boardLock.try_lock();
+            ++retry;
         }
-        standalone_.setNoteFrequencyTable(&rtMtsHz_, false);
-    } else if (hasCustomTuning_.load(std::memory_order_acquire)) {
-        standalone_.setNoteFrequencyTable(&rtTuningHzBuf_.read(), true);
-    } else {
-        standalone_.setNoteFrequencyTable(nullptr, true);
     }
 
+    const bool hwReady = systemRomLoaded_.load(std::memory_order_acquire)
+                      || (boardLock.owns_lock() && board_ != nullptr && board_->isReady());
+    if (wantHwBoard && hwReady && !boardLock.owns_lock()) {
+        deferredMidi_.addEvents(midiMessages, 0, -1, 0);
+        midiMessages.clear();
+        buffer.clear();
+        return;
+    }
+
+    const suite::RtSettings rtSet = rtSettingsBuf_.read();
+    const auto curCcRev = midiCc_.revision();
+    const bool ccChanged = (curCcRev != rtLastCcRev_);
+    if (ccChanged) {
+        rtLastCcRev_ = curCcRev;
+        hwToneSyncPending_.store(true, std::memory_order_release);
+    }
+    if (apvtsDirty_.exchange(false, std::memory_order_acq_rel) || ccChanged || !hasLivePatch_) {
+        lastLivePatch_ = readCurrentPatchFromApvts();
+        hasLivePatch_ = true;
+        standalone_.setPatch(lastLivePatch_);
+    }
+    const cz1::Cz1Patch& livePatch = lastLivePatch_;
+
+    if (mtsClient_.hasMaster()) {
+        int n = 0;
+        while (n < 128) {
+            const double h = mtsClient_.noteToHz(n, -1);
+            const bool validHz = (h > 1.0 && std::isfinite(h));
+            if (validHz)
+                rtMtsHz_[static_cast<size_t>(n)] = h;
+            if (!validHz)
+                rtMtsHz_[static_cast<size_t>(n)] = 440.0 * std::exp2((double(n) - 69.0) / 12.0);
+            ++n;
+        }
+        standalone_.setNoteFrequencyTable(&rtMtsHz_, false);
+    }
+    if (!mtsClient_.hasMaster() && hasCustomTuning_.load(std::memory_order_acquire))
+        standalone_.setNoteFrequencyTable(&rtTuningHzBuf_.read(), true);
+    if (!mtsClient_.hasMaster() && !hasCustomTuning_.load(std::memory_order_acquire))
+        standalone_.setNoteFrequencyTable(nullptr, true);
+
+    const int clampedLimit = std::clamp(rtSet.polyphonyLimit, 1, cz1::Cz1StandaloneEngine::kMaxVoices);
     const int effectivePoly = (rtSet.polyphonyLimit > 0)
-        ? std::clamp(rtSet.polyphonyLimit, 1, cz1::Cz1StandaloneEngine::kMaxVoices)
+        ? clampedLimit
         : cz1::Cz1StandaloneEngine::kMaxVoices;
 
     standalone_.setA4Hz(static_cast<float>(rtSet.masterTuneA4Hz));
@@ -794,11 +857,8 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
     standalone_.setVoiceSpread(rtSet.voiceSpread);
     standalone_.setVintageDrift(rtSet.vintageDrift);
     standalone_.setBendRangeOverride(rtSet.pitchBendRangeOverride > 0 ? rtSet.pitchBendRangeOverride : -1);
-    standalone_.setPatch(livePatch);
 
-    const EngineMode reqMode = engineMode();
-    std::unique_lock<std::mutex> boardLock(boardMutex_, std::try_to_lock);
-    const bool useHwBoard = (reqMode != EngineMode::StandalonePd)
+    const bool useHwBoard = wantHwBoard
                          && boardLock.owns_lock()
                          && board_ != nullptr
                          && board_->isReady();
@@ -807,18 +867,10 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         board_->setPolyLimit(effectivePoly);
     }
 
-    if (reqMode != EngineMode::StandalonePd && !boardLock.owns_lock()) {
-        for (const auto meta : midiMessages)
-            deferredMidi_.addEvent(meta.getMessage(), 0);
-    }
+    if (wantHwBoard && !boardLock.owns_lock())
+        deferredMidi_.addEvents(midiMessages, 0, -1, 0);
 
     drainUiCommandsRt(useHwBoard);
-
-    const auto curCcRev = midiCc_.revision();
-    if (curCcRev != rtLastCcRev_) {
-        rtLastCcRev_ = curCcRev;
-        hwToneSyncPending_.store(true, std::memory_order_release);
-    }
 
     // Live knob -> Hardware edit-buffer sync (throttled cleanly to ~20 Hz)
     if (useHwBoard && hwToneSyncPending_.load(std::memory_order_acquire)) {
@@ -1577,6 +1629,7 @@ void OpenAMCZ1Processor::savePatchToUserBank(const juce::String& name,
         std::scoped_lock lk(metaMutex_);
         currentPatchName_ = cleanName;
     }
+    apvtsDirty_.store(true, std::memory_order_release);
 
     const cz1::RawCz1Tone packed = cz1::packRawTone(p);
     StoredBank* target = nullptr;
@@ -1676,6 +1729,7 @@ void OpenAMCZ1Processor::renameUserPatch(const juce::String& bankId, int slotInd
         currentCleanTone_ = b->tones[static_cast<size_t>(slotIndex)];
         std::scoped_lock lk(metaMutex_);
         currentPatchName_ = clean;
+        apvtsDirty_.store(true, std::memory_order_release);
     }
     saveUserBankToDisk(*b);
     rebuildPatchManager();
@@ -1717,6 +1771,7 @@ void OpenAMCZ1Processor::deleteUserPatch(const juce::String& bankId, int slotInd
         currentCleanTone_ = b->tones[static_cast<size_t>(slotIndex)];
         std::scoped_lock lk(metaMutex_);
         currentPatchName_ = "USER PD TONE";
+        apvtsDirty_.store(true, std::memory_order_release);
     }
     saveUserBankToDisk(*b);
     rebuildPatchManager();
@@ -1849,6 +1904,7 @@ void OpenAMCZ1Processor::applyPatchBlock(const juce::MemoryBlock& mb) {
     currentBankId_ = tree.getProperty("bankId", currentBankId_).toString();
     currentPatchIdx_ = static_cast<int>(tree.getProperty("patchIdx", currentPatchIdx_));
     patchDirty_.store(static_cast<bool>(tree.getProperty("dirty", false)), std::memory_order_release);
+    apvtsDirty_.store(true, std::memory_order_release);
     hwToneSyncPending_.store(true, std::memory_order_release);
 }
 
@@ -2110,6 +2166,7 @@ void OpenAMCZ1Processor::changeProgramName(int index, const juce::String& newNam
     if (index == currentPatchIdx_) {
         std::scoped_lock lk(metaMutex_);
         currentPatchName_ = newName.trim().substring(0, 16);
+        apvtsDirty_.store(true, std::memory_order_release);
     }
 }
 
@@ -2206,6 +2263,7 @@ void OpenAMCZ1Processor::setStateInformation(const void* data, int sizeInBytes) 
 
     pushRtSettings();
     updateReportedLatency();
+    apvtsDirty_.store(true, std::memory_order_release);
     hwToneSyncPending_.store(true, std::memory_order_release);
     const cz1::Cz1Patch restoredPatch = readCurrentPatchFromApvts();
     standalone_.setPatch(restoredPatch);

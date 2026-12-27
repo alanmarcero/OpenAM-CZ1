@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.3
+
+- Switched Windows builds to `ClangCL` (`/O2 /clang:-O3`), added `uPD7810` direct fast-memory pointers across all 6 MCUs, parallelized active multi-board hardware blocks via `MultiBoardPool`, and gated per-block parameter synchronization on dirty flags to eliminate audio-thread lock contention.
+
 ## v1.0.2
 
 - Added a version readout (`v1.0.2`) to the bottom-right corner of the hover info bar, clear of parameter hover text and the window resize grip.

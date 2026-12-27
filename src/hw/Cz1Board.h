@@ -9,9 +9,13 @@
 #include "sysex/Cz1Patch.h"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace cz1 {
@@ -215,6 +219,51 @@ private:
     float dcInR_ = 0.0f, dcOutR_ = 0.0f;
 };
 
+// Refcounted work-stealing pool for rendering active secondary hardware boards concurrently with Board 0.
+// Threads are explicitly joined when the last board/processor releases its reference, never in ~MultiBoardPool().
+class MultiBoardPool {
+public:
+    static MultiBoardPool& instance() noexcept;
+
+    void acquire();
+    void release() noexcept;
+
+    void renderParallel(Cz1Board* primary, float* primL, float* primR,
+                        Cz1Board* const* secBoards, float* const* secL, float* const* secR,
+                        int numSec, int sliceFrames) noexcept;
+
+private:
+    static constexpr size_t kMaxSecBoards = 2;
+    static constexpr size_t kMaxSlots = 8;
+
+    struct Slot {
+        std::atomic<bool> inUse{false};
+        std::atomic<bool> active{false};
+        std::atomic<int> workersInSlot{0};
+        std::array<Cz1Board*, kMaxSecBoards> boards{};
+        std::array<float*, kMaxSecBoards> outL{};
+        std::array<float*, kMaxSecBoards> outR{};
+        int slice = 0;
+        int count = 0;
+        std::atomic<int> next{0};
+        std::atomic<int> done{0};
+    };
+
+    MultiBoardPool() = default;
+    ~MultiBoardPool();
+    void workerLoop() noexcept;
+
+    std::mutex lifecycleMtx_;
+    int refCount_ = 0;
+    std::vector<std::thread> workers_;
+
+    std::mutex workMtx_;
+    std::condition_variable cv_;
+    uint64_t workEpoch_ = 0;
+    std::atomic<bool> stop_{false};
+    std::array<Slot, kMaxSlots> slots_{};
+};
+
 // 3x stacked CZ-1 hardware boards (3 x 8 = 24 dual-line voices / 48 oscillators).
 // Board 0 owns the primary LCD, front-panel buttons, NVRAM backup, and MIDI out;
 // Boards 1..2 mirror ROMs/cartridge/patches/controllers and step only on demand.
@@ -225,6 +274,9 @@ public:
     static constexpr int kMaxVoices      = kNumBoards * kVoicesPerBoard;
 
     Cz1BoardRack();
+    ~Cz1BoardRack();
+    Cz1BoardRack(const Cz1BoardRack&) = delete;
+    Cz1BoardRack& operator=(const Cz1BoardRack&) = delete;
 
     void prepare(double hostSampleRate) noexcept;
     bool loadRoms(const Cz1RomSet& roms, bool coldBootInitialize = true);
@@ -287,8 +339,8 @@ private:
     std::array<int, kNumBoards> tailFrames_{};
     std::array<bool, kNumBoards> sustainedBoard_{};
 
-    std::array<float, kMixChunkFrames> mixL_{};
-    std::array<float, kMixChunkFrames> mixR_{};
+    std::array<std::array<float, kMixChunkFrames>, kNumBoards - 1> mixL_{};
+    std::array<std::array<float, kMixChunkFrames>, kNumBoards - 1> mixR_{};
 };
 
 } // namespace cz1

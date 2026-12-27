@@ -357,6 +357,7 @@ private:
     std::atomic<bool> rc30Loaded_{false};
     std::atomic<bool> keybedVisible_{true};
     std::atomic<bool> patchDirty_{false};
+    std::atomic<bool> apvtsDirty_{true};
     std::atomic<bool> suppressParamListener_{false};
     std::atomic<bool> hwToneSyncPending_{false};
     std::atomic<int> pendingMidiPcSlot_{-1};
@@ -364,6 +365,8 @@ private:
     int pendingMidiBankLsb_ = -1;
 
     // Audio-thread live performance state
+    cz1::Cz1Patch lastLivePatch_ = cz1::makeInitPatch();
+    bool hasLivePatch_ = false;
     uint64_t rtHeldLo_ = 0u;
     uint64_t rtHeldHi_ = 0u;
     int rtPitchBend14_ = 8192;

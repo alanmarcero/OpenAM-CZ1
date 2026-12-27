@@ -163,6 +163,45 @@ int main() {
         CHECK(txCaptured == 0xA5);         // Echoed out via TXB!
     }
 
+    // 4. Direct fast-memory pointer path respects iram (MM bit 3) and MMIO callback fallback
+    {
+        std::array<uint8_t, 0x4000> rom{};
+        std::array<uint8_t, 0x2000> ram{};
+        int mmioReads = 0;
+        int mmioWrites = 0;
+        uint8_t mmioLatch = 0x5Au;
+
+        CpuUpd7810 fastCpu;
+        fastCpu.setFastMemory(rom.data(), static_cast<uint32_t>(rom.size()),
+                              ram.data(), 0x8000u, static_cast<uint32_t>(ram.size()));
+        fastCpu.onMemRead = [&](uint16_t a) -> uint8_t {
+            if (a == 0xC002u) {
+                ++mmioReads;
+                return mmioLatch;
+            }
+            return 0xEEu;
+        };
+        fastCpu.onMemWrite = [&](uint16_t a, uint8_t v) {
+            if (a == 0xC000u) {
+                ++mmioWrites;
+                mmioLatch = v;
+            }
+        };
+
+        rom[0] = 0x70; rom[1] = 0x69; rom[2] = 0x02; rom[3] = 0xC0; // MOV A, (0xC002)
+        rom[4] = 0x70; rom[5] = 0x79; rom[6] = 0x10; rom[7] = 0x80; // MOV (0x8010), A
+        rom[8] = 0x70; rom[9] = 0x79; rom[10] = 0x20; rom[11] = 0xFF; // MOV (0xFF20), A -> iram
+        rom[12] = 0x70; rom[13] = 0x79; rom[14] = 0x00; rom[15] = 0xC0; // MOV (0xC000), A -> MMIO
+        fastCpu.reset();
+        fastCpu.step();
+        fastCpu.step();
+        fastCpu.step();
+        fastCpu.step();
+        CHECK(mmioReads == 1 && mmioWrites == 1);
+        CHECK(ram[0x0010] == 0x5Au);
+        CHECK(fastCpu.state().iram[0x20] == 0x5Au);
+    }
+
     std::cout << "[PASS] test_upd7810 passed all ISA, skip-chain, L0/L1, MUL/DIV, timer, UART, and IRQ checks!\n";
     return 0;
 }

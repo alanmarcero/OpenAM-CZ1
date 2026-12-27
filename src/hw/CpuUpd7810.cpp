@@ -101,35 +101,6 @@ void CpuUpd7810::reset() {
     s_.rxs = 0xFFFF;
 }
 
-uint8_t CpuUpd7810::readMem(uint16_t addr) const {
-    if (addr >= 0xFF00 && (s_.mm & 0x08) != 0)
-        return s_.iram[addr & 0xFF];
-    if (onMemRead)
-        return onMemRead(addr);
-    return 0xFF;
-}
-
-void CpuUpd7810::writeMem(uint16_t addr, uint8_t val) {
-    if (addr >= 0xFF00 && (s_.mm & 0x08) != 0) {
-        s_.iram[addr & 0xFF] = val;
-        return;
-    }
-    if (onMemWrite)
-        onMemWrite(addr, val);
-}
-
-uint8_t CpuUpd7810::fetch8() {
-    const uint8_t v = readMem(s_.pc);
-    s_.pc = static_cast<uint16_t>(s_.pc + 1);
-    return v;
-}
-
-uint16_t CpuUpd7810::fetch16() {
-    const uint8_t lo = fetch8();
-    const uint8_t hi = fetch8();
-    return static_cast<uint16_t>((uint16_t(hi) << 8) | lo);
-}
-
 void CpuUpd7810::push8(uint8_t v) {
     s_.sp = static_cast<uint16_t>(s_.sp - 1);
     writeMem(s_.sp, v);
