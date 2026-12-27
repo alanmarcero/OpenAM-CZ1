@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.0.2
+
+- Added a version readout (`v1.0.2`) to the bottom-right corner of the hover info bar, clear of parameter hover text and the window resize grip.
+
 ## v1.0.1
 
 - Expanded polyphony from `8` to `24` dual-line voices (`48` oscillators) across both engines:

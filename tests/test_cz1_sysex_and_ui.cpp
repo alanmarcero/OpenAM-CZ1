@@ -230,6 +230,11 @@ int main() {
             CHECK(editor->getWidth() == cz1_plugin::OpenAMCZ1Editor::kBaseWidth);
             CHECK(editor->getHeight() == cz1_plugin::OpenAMCZ1Editor::kExpandedHeight);
 
+            suite::HoverInfoBar verBar;
+            CHECK(verBar.versionText() == juce::String("v" JucePlugin_VersionString));
+            verBar.setVersionText({});
+            CHECK(verBar.versionText().isEmpty());
+
             for (float scale : { 0.75f, 1.0f, 1.25f, 1.5f, 2.0f }) {
                 editor->setZoomScale(scale);
                 CHECK(editor->getWidth() == juce::roundToInt(float(cz1_plugin::OpenAMCZ1Editor::kBaseWidth) * scale));
