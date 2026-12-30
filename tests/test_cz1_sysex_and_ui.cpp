@@ -534,6 +534,112 @@ int main() {
             CHECK(edWave3->isPatchBrowserOpen() && pb->searchText().isEmpty() && !pb->filteredPatches().empty());
             CHECK(pb->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)) && !edWave3->isPatchBrowserOpen());
 
+            // Wave 3.3b: Interactive MIDI Learn (banner, CC 120/121/123 guard, CC 64/0/74 capture, Unison CC, Esc cancel)
+            {
+                auto* vibP = dynamic_cast<juce::RangedAudioParameter*>(proc->apvts().getParameter(cz1::ParamIds::kVibDepth));
+                CHECK(vibP != nullptr);
+                vibP->setValueNotifyingHost(vibP->convertTo0to1(25.0f));
+                const int hostVib = juce::roundToInt(vibP->convertFrom0to1(vibP->getValue()));
+                const int baseChildren = edWave3->getNumChildComponents();
+
+                auto runCcBlock = [&](std::initializer_list<std::pair<int, int>> ccs) {
+                    juce::AudioBuffer<float> buf(2, 128);
+                    buf.clear();
+                    juce::MidiBuffer midi;
+                    int sample = 0;
+                    for (const auto& kv : ccs) {
+                        midi.addEvent(juce::MidiMessage::controllerEvent(1, kv.first, kv.second), sample);
+                        sample += 8;
+                    }
+                    proc->processBlock(buf, midi);
+                };
+
+                proc->midiCc().startLearn(cz1::ParamIds::kVibDepth, edWave3.get());
+                CHECK(proc->midiCc().isLearning(cz1::ParamIds::kVibDepth));
+                CHECK(proc->midiCc().learningDisplayName() == vibP->getName(64));
+                CHECK(edWave3->getNumChildComponents() == baseChildren + 1);
+                edWave3->syncUiNow();
+
+                // Channel Mode Messages CC 120/121/123 must never hijack armed MIDI Learn
+                runCcBlock({{120, 0}, {121, 0}, {123, 0}});
+                CHECK(proc->midiCc().isLearning(cz1::ParamIds::kVibDepth));
+                CHECK(proc->midiCc().assignment(cz1::ParamIds::kVibDepth) == -1);
+
+                // CC 64 and CC 0 must be captured during learn and applied on the same block
+                runCcBlock({{64, 127}});
+                CHECK(!proc->midiCc().isLearning());
+                CHECK(proc->midiCc().assignment(cz1::ParamIds::kVibDepth) == 64);
+                CHECK(proc->midiCc().hasMapping(64));
+                CHECK(proc->readUiSnapshot().patch.vibratoDepth == 99);
+                CHECK(proc->midiCc().flushHostNotification());
+                CHECK(!proc->midiCc().flushHostNotification());
+
+                proc->midiCc().startLearn(cz1::ParamIds::kVibDepth, edWave3.get());
+                runCcBlock({{0, 0}});
+                CHECK(!proc->midiCc().isLearning());
+                CHECK(proc->midiCc().assignment(cz1::ParamIds::kVibDepth) == 0);
+                CHECK(!proc->midiCc().hasMapping(64));
+                CHECK(proc->readUiSnapshot().patch.vibratoDepth == 0);
+                CHECK(proc->midiCc().flushHostNotification());
+
+                proc->midiCc().startLearn(cz1::ParamIds::kVibDepth, edWave3.get());
+                runCcBlock({{74, 127}});
+                CHECK(proc->midiCc().assignment(cz1::ParamIds::kVibDepth) == 74);
+                CHECK(proc->readUiSnapshot().patch.vibratoDepth == 99);
+                CHECK(proc->midiCc().flushHostNotification());
+
+                // Unlearn reverts live DSP snapshot back to host parameter value
+                proc->midiCc().assignCc(cz1::ParamIds::kVibDepth, -1);
+                runCcBlock({});
+                CHECK(proc->midiCc().assignment(cz1::ParamIds::kVibDepth) == -1);
+                CHECK(proc->readUiSnapshot().patch.vibratoDepth == hostVib);
+
+                // Analog Unison MIDI Learn updates both DSP and AnalogUnisonStrip UI
+                if (auto* uniOnP = proc->apvts().getParameter(suite::kParamUnisonOn))
+                    uniOnP->setValueNotifyingHost(0.0f);
+                runCcBlock({});
+                edWave3->syncUiNow();
+
+                suite::AnalogUnisonStrip* unisonStrip = nullptr;
+                std::vector<juce::Component*> walk{edWave3.get()};
+                while (!walk.empty() && unisonStrip == nullptr) {
+                    auto* cur = walk.back();
+                    walk.pop_back();
+                    if (auto* u = dynamic_cast<suite::AnalogUnisonStrip*>(cur)) {
+                        unisonStrip = u;
+                        break;
+                    }
+                    int ci = 0;
+                    while (ci < cur->getNumChildComponents()) {
+                        walk.push_back(cur->getChildComponent(ci));
+                        ++ci;
+                    }
+                }
+                CHECK(unisonStrip != nullptr && !unisonStrip->isUnisonEnabled());
+
+                proc->midiCc().startLearn(suite::kParamUnisonOn, edWave3.get());
+                runCcBlock({{75, 127}});
+                edWave3->syncUiNow();
+                CHECK(proc->midiCc().assignment(suite::kParamUnisonOn) == 75);
+                CHECK(proc->midiCc().valueFor(suite::kParamUnisonOn) >= 0.5f);
+                CHECK(unisonStrip->isUnisonEnabled());
+                CHECK(proc->midiCc().flushHostNotification());
+
+                proc->midiCc().assignCc(suite::kParamUnisonOn, -1);
+                runCcBlock({});
+                edWave3->syncUiNow();
+                CHECK(!unisonStrip->isUnisonEnabled());
+
+                // Escape cancels active MIDI Learn and detaches LearnBanner
+                proc->midiCc().startLearn(cz1::ParamIds::kVibDepth, edWave3.get());
+                CHECK(proc->midiCc().isLearning(cz1::ParamIds::kVibDepth));
+                CHECK(edWave3->getNumChildComponents() == baseChildren + 1);
+                CHECK(edWave3->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)));
+                CHECK(!proc->midiCc().isLearning());
+                CHECK(edWave3->getNumChildComponents() == baseChildren);
+                edWave3->syncUiNow();
+            }
+
             // Wave 3.4: Concurrent processBlock + MIDI/CC + Rapid 0.5x..2.0x Resize, 6 Env Tabs & Overlay Stress
             std::atomic<bool> stopAudio{false};
             std::atomic<bool> audioFinite{true};

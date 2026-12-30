@@ -317,7 +317,7 @@ Cz1FasciaPanel::Cz1FasciaPanel(cz1_plugin::OpenAMCZ1Processor& proc, Callbacks c
 }
 
 void Cz1FasciaPanel::syncFromProcessor(const cz1_plugin::UiSnapshot& snap) {
-    unisonStrip_.syncFromProcessor();
+    unisonStrip_.syncFromProcessor(proc_.midiCc());
     lcd_.updateFromSnapshot(snap);
 
     const auto em = snap.engineMode;

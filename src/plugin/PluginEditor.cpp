@@ -351,6 +351,11 @@ bool OpenAMCZ1Editor::keyPressed(const juce::KeyPress& key) {
     if (key == juce::KeyPress::escapeKey) {
         if (modalActive || textFocused)
             return false;
+        if (proc_.midiCc().isLearning()) {
+            proc_.midiCc().cancelLearn();
+            syncUiNow();
+            return true;
+        }
         if (browserDrawer_ && browserDrawer_->isVisible()) {
             closePatchBrowser();
             return true;
@@ -417,8 +422,16 @@ void OpenAMCZ1Editor::syncUiNow() {
                                            proc_.isPatchDirty());
     }
 
-    if (hoveredParamId_.isNotEmpty())
+    if (proc_.midiCc().isLearning()) {
+        hoverBar_.setInfo(proc_.midiCc().learningDisplayName(), "", -1, false, true,
+                          "Listening for incoming MIDI CC (Esc or click banner to cancel)");
+        return;
+    }
+    if (hoveredParamId_.isNotEmpty()) {
         handleParamHover(hoveredParamId_, hoveredDesc_);
+        return;
+    }
+    hoverBar_.clearInfo();
 }
 
 void OpenAMCZ1Editor::timerCallback() {

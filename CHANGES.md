@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4
+
+- Added top-level MIDI Learn and MIDI Unlearn items to every parameter right-click menu (including envelope node and Analog Unison group menus), an in-editor MIDI Learn banner (Esc or click to cancel), and active MIDI Learn status in the hover info bar.
+- Ignored MIDI Channel Mode Messages (CC 120-127) during MIDI Learn, skipped Bank Select (CC 0/32) and Sustain (CC 64) when consumed by MIDI Learn or CC mapping, and synced learned Analog Unison CCs live per chunk and on the fascia strip.
+
 ## v1.0.3
 
 - Switched Windows builds to `ClangCL` (`/O2 /clang:-O3`), added `uPD7810` direct fast-memory pointers across all 6 MCUs, parallelized active multi-board hardware blocks via `MultiBoardPool`, and gated per-block parameter synchronization on dirty flags to eliminate audio-thread lock contention.

@@ -736,7 +736,27 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
     if (msg.isController()) {
         const int cc  = msg.getControllerNumber();
         const int val = msg.getControllerValue();
-        if (midiCc_.applyCc(cc, val)) {
+        if (cc == 120) {
+            rtHeldLo_ = 0u;
+            rtHeldHi_ = 0u;
+            clearActiveNoteMapRt();
+            standalone_.allSoundOff();
+            if (useHwBoard)
+                board_->allSoundOff();
+            return;
+        }
+        if (cc == 123) {
+            rtHeldLo_ = 0u;
+            rtHeldHi_ = 0u;
+            clearActiveNoteMapRt();
+            standalone_.allNotesOff();
+            if (useHwBoard)
+                board_->allNotesOff();
+            return;
+        }
+
+        const bool ccConsumed = (cc < 120) && midiCc_.applyCc(cc, val);
+        if (ccConsumed) {
             rtLastCcRev_ = midiCc_.revision();
             lastLivePatch_ = readCurrentPatchFromApvts();
             hasLivePatch_ = true;
@@ -744,34 +764,21 @@ void OpenAMCZ1Processor::processMidiSliceRt(const juce::MidiMessage& msg, bool u
             hwToneSyncPending_.store(true, std::memory_order_release);
         }
 
-        if (cc == 0) {
+        if (cc == 0 && !ccConsumed)
             pendingMidiBankMsb_ = val;
-        } else if (cc == 32) {
+        if (cc == 32 && !ccConsumed)
             pendingMidiBankLsb_ = val;
-        } else if (cc == 1) {
+        if (cc == 1) {
             rtModWheel7_ = val;
             standalone_.setModWheel7(val);
             if (useHwBoard)
                 board_->setModWheel7(val);
-        } else if (cc == 64) {
+        }
+        if (cc == 64 && !ccConsumed) {
             const bool down = rtSet.sustainInverted ? (val < 64) : (val >= 64);
             standalone_.setSustainPedal(down);
             if (useHwBoard)
                 board_->setSustainPedal(down);
-        } else if (cc == 120) {
-            rtHeldLo_ = 0u;
-            rtHeldHi_ = 0u;
-            clearActiveNoteMapRt();
-            standalone_.allSoundOff();
-            if (useHwBoard)
-                board_->allSoundOff();
-        } else if (cc == 123) {
-            rtHeldLo_ = 0u;
-            rtHeldHi_ = 0u;
-            clearActiveNoteMapRt();
-            standalone_.allNotesOff();
-            if (useHwBoard)
-                board_->allNotesOff();
         }
     }
 }
@@ -905,7 +912,6 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
         deferredMidi_.clear();
     }
 
-    auto unisonParams = unisonRefs_.readWithCc(midiCc_);
     double bpm = 120.0;
     if (auto* ph = getPlayHead()) {
         if (const auto pos = ph->getPosition()) {
@@ -958,6 +964,7 @@ void OpenAMCZ1Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mi
                 standalone_.renderFrames(outL + localCursor, outR + localCursor, slice);
         }
 
+        const auto unisonParams = unisonRefs_.readWithCc(midiCc_);
         analogUnison_.process(outL, outR, chunkLen, unisonParams);
         postFx_.process(outL, outR, chunkLen, rtSet.postFx, bpm);
         limiter_.process(outL, outR, chunkLen);
